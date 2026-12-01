@@ -9,8 +9,8 @@ import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 
 class Yesporn : MainAPI() {
-    override var mainUrl              = "https://yesporn.vip"
-    override var name                 = "Yesporn"
+    override var mainUrl              = "https://www.wowxxx.to/"
+    override var name                 = "wow"
     override val hasMainPage          = true
     override var lang                 = "en"
     override val hasQuickSearch       = false
