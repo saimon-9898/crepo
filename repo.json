@@ -1,9 +1,9 @@
 {
-  "iconUrl": "https://raw.githubusercontent.com/Kraptor123/Cs-GizliKeyif/refs/heads/master/.github/logo/gizlikeyif.png",
-  "name": "Cs-GizliKeyif +18 | @kraptor123",
+  "iconUrl": "https://raw.githubusercontent.com/saimon-9898/crepo/refs/heads/master/.github/logo/gizlikeyif.png",
+  "name": "Crepo +18",
   "description": "+18 Repo",
   "manifestVersion": 1,
   "pluginLists": [
-    "https://raw.githubusercontent.com/Kraptor123/Cs-GizliKeyif/refs/heads/builds/plugins.json"
+    "https://raw.githubusercontent.com/saimon-9898/crepo/refs/heads/builds/plugins.json"
   ]
 }

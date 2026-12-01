@@ -83,7 +83,7 @@ subprojects {
     cloudstream {
         setRepo(
             System.getenv("GITHUB_REPOSITORY")
-                ?: "https://github.com/Kraptor123/Cs-GizliKeyif"
+                ?: "https://github.com/saimon-9898/crepo"
         )
 
         authors = listOf("kraptor")
