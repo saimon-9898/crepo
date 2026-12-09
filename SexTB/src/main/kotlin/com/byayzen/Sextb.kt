@@ -24,6 +24,16 @@ class Sextb : MainAPI() {
     /** Characters DoodStream's `makePlay()` uses for the random part of a playable URL. */
     private val DOOD_RANDOM_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
+    /** Dean Edwards' p.a.c.k.e.r, used by the filemoon/vidhide players the site embeds. */
+    private val PACKER_REGEX = Regex(
+        """eval\(function\(p,a,c,k,e,d\)\{.*?\}\('(.*?)',(\d+),(\d+),'(.*?)'\.split\('\|'\)""",
+        setOf(RegexOption.DOT_MATCHES_ALL)
+    )
+    private val PACKER_TOKEN_REGEX = Regex("""\b\w+\b""")
+    private val PACKER_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    private val PACKER_HLS_REGEX = Regex("""https?://[^\s"'\\]+\.(?:m3u8|txt)[^\s"'\\]*""")
+    private val PACKER_MP4_REGEX = Regex("""https?://[^\s"'\\]+\.mp4[^\s"'\\]*""")
+
     private val userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -709,6 +719,10 @@ class Sextb : MainAPI() {
                     if (collected.isEmpty() && resolveDood(iframe, label, pageUrl, seen, callback)) {
                         found = true
                     }
+                    // filemoon/vidhide players keep their sources behind a packer.
+                    if (!found && resolvePacked(iframe, label, pageUrl, seen, callback)) {
+                        found = true
+                    }
                 }
             } catch (e: Exception) {
                 Log.d(name, "server $label failed: ${e.message}")
@@ -744,6 +758,61 @@ class Sextb : MainAPI() {
             emitted = true
         }
         return emitted
+    }
+
+    /**
+     * Resolves the filemoon/vidhide-style players the site embeds (ryderjet.com and its
+     * rotating domains). They ship a `jwplayer` setup whose sources are hidden behind
+     * Dean Edwards' p.a.c.k.e.r, so the URLs are not in the markup at all and the bundled
+     * extractors do not match the domain. Decode the packer and emit the real playlist.
+     */
+    private suspend fun resolvePacked(
+        iframe: String,
+        label: String,
+        referer: String,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            throttle()
+            val page = app.get(iframe, referer = referer, headers = reqHeaders(referer)).text
+            if (!page.contains("eval(function(p,a,c,k,e,d)")) return false
+            val match = PACKER_REGEX.find(page) ?: return false
+            val payload = match.groupValues[1]
+            val base = match.groupValues[2].toIntOrNull() ?: return false
+            val keys = match.groupValues[4].split('|')
+            val decoded = PACKER_TOKEN_REGEX.replace(payload) { token ->
+                var value = 0
+                var valid = token.value.isNotEmpty()
+                for (ch in token.value) {
+                    val index = PACKER_ALPHABET.indexOf(ch)
+                    if (index < 0) {
+                        valid = false
+                        break
+                    }
+                    value = value * base + index
+                }
+                if (valid && value < keys.size && keys[value].isNotEmpty()) keys[value] else token.value
+            }
+            val hls = PACKER_HLS_REGEX.find(decoded)?.value
+            val mp4 = PACKER_MP4_REGEX.find(decoded)?.value
+            val url = hls ?: mp4 ?: return false
+            val origin = URI(iframe).let { "${it.scheme}://${it.host}" }
+            val type = if (url.contains(".mp4")) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+            emitRaw(
+                label,
+                label,
+                url,
+                type,
+                "$origin/",
+                Qualities.Unknown.value,
+                seen,
+                callback
+            )
+        } catch (e: Exception) {
+            Log.d(name, "packed resolve failed: ${e.message}")
+            false
+        }
     }
 
     /**
