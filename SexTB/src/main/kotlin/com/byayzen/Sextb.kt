@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addActors
 import com.lagradost.cloudstream3.utils.*
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -23,6 +24,9 @@ class Sextb : MainAPI() {
 
     /** Characters DoodStream's `makePlay()` uses for the random part of a playable URL. */
     private val DOOD_RANDOM_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+    /** Upper bound on profile pages walked for one actress, so a bad count cannot loop. */
+    private val MAX_PROFILE_PAGES = 40
 
     /** Dean Edwards' p.a.c.k.e.r, used by the filemoon/vidhide players the site embeds. */
     private val PACKER_REGEX = Regex(
@@ -381,13 +385,38 @@ class Sextb : MainAPI() {
 
         // Only the "Videos for <name>" tray holds her videos; other trays hold related
         // actresses, ads or cam links that must not become episodes.
-        val videoTray = doc.select("section.tray").firstOrNull { sec ->
+        fun videoSection(document: Document): Element? = document.select("section.tray").firstOrNull { sec ->
             val heading = sec.selectFirst(".tray-title .h-text") ?: sec.selectFirst(".tray-title")
             heading?.text()?.trim()?.startsWith("Videos for") == true
         }
-        val videoCards = (videoTray ?: doc).select("div.tray-item")
+        val videoTray = videoSection(doc)
+        val allCards = LinkedHashMap<String, SearchResponse>()
+        (videoTray ?: doc).select("div.tray-item")
             .mapNotNull { it.toMovieCard() }
-            .distinctBy { it.url }
+            .forEach { allCards.putIfAbsent(it.url, it) }
+
+        // The tray paginates ("Videos for X (381)", 12 per page). Walk every page so the
+        // profile lists all her videos and not just the first screen. Filters are query
+        // parameters, so a filtered profile paginates through the same loop.
+        val totalVideos = videoTray
+            ?.let { Regex("""\((\d+)\)""").find(it.text())?.groupValues?.get(1)?.toIntOrNull() }
+            ?: 0
+        val perPage = allCards.size.coerceAtLeast(1)
+        val pageCount = minOf(MAX_PROFILE_PAGES, (totalVideos + perPage - 1) / perPage).coerceAtLeast(1)
+        for (page in 2..pageCount) {
+            delay(250)
+            val pageText = runCatching {
+                app.get(pageUrl(finalUrl, page), headers = reqHeaders(finalUrl)).text
+            }.getOrNull() ?: break
+            if (isRateLimited(pageText)) break
+            val section = videoSection(Jsoup.parse(pageText)) ?: break
+            var added = 0
+            section.select("div.tray-item").mapNotNull { it.toMovieCard() }.forEach { card ->
+                if (allCards.putIfAbsent(card.url, card) == null) added++
+            }
+            if (added == 0) break
+        }
+        val videoCards = allCards.values.toList()
         val episodes = videoCards.mapIndexed { index, item ->
             newEpisode(item.url) {
                 this.name = item.name
