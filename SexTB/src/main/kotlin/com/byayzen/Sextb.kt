@@ -610,47 +610,38 @@ class Sextb : MainAPI() {
     ): Boolean {
         val pageUrl = data.substringBefore("#")
         throttle()
-        var res = app.get(pageUrl, headers = reqHeaders("$mainUrl/"))
-        if (isRateLimited(res.text)) {
-            delay(6000)
+        val res = app.get(pageUrl, headers = reqHeaders("$mainUrl/"))
+
+        // The post page only carries a stale token and a "watch ping" flag. The working
+        // pt/pk pair and the actual server buttons live on the /e/<slug> embed page that
+        // the site links as og:video:url, and every POST burns the token it was issued
+        // with, so the page has to be fetched again for each server.
+        val embedUrl = res.document.selectFirst("meta[property=og:video:url]")
+            ?.attr("content")
+            ?.takeIf { it.startsWith("http") }
+            ?: "$mainUrl/e/" + pageUrl.trimEnd('/').substringAfterLast('/')
+
+        suspend fun fetchEmbed() = runCatching {
             throttle()
-            res = app.get(pageUrl, headers = reqHeaders("$mainUrl/"))
-        }
-        val doc = res.document
+            var page = app.get(embedUrl, headers = reqHeaders(pageUrl))
+            if (isRateLimited(page.text)) {
+                delay(6000)
+                throttle()
+                page = app.get(embedUrl, headers = reqHeaders(pageUrl))
+            }
+            page
+        }.getOrNull()
 
-        val token = doc.selectFirst("meta#token, meta[name=_token]")?.attr("value")
-        val socket = doc.selectFirst("meta#socket, meta[name=_socket]")?.attr("value")
-        val filmId = Regex("""(?:var\s+filmId|data-film|"filmId")\s*[=:]\s*["']?(\d+)""")
-            .find(res.text)?.groupValues?.get(1)
-        // The player page ships its token pair inline as `var pt = "...", pk = "..."`.
-        // Older layouts used __pt/__pk, so accept both spellings: a markup change must
-        // not silently kill every link again.
-        var pt = Regex("""(?:__pt|\bpt)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
-            .find(res.text)?.groupValues?.get(1)
-        var pk = Regex("""(?:__pk|\bpk)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
-            .find(res.text)?.groupValues?.get(1)
+        val embed = fetchEmbed() ?: return false
+        val embedDoc = embed.document
 
-        if (filmId == null) {
-            Log.e(name, "player metadata missing: filmId")
-            return false
-        }
+        val filmId = Regex("""data-film=["'](\d+)["']""")
+            .find(embedDoc.html())?.groupValues?.get(1)
+            ?: Regex("""(?:var\s+filmId|"filmId")\s*[=:]\s*["']?(\d+)""")
+                .find(res.text)?.groupValues?.get(1)
+            ?: return false
 
-        // The basic-auth pair is optional: /ajax/player answers the POST without it.
-        val auth = if (!token.isNullOrEmpty() && !socket.isNullOrEmpty()) {
-            "Basic " + base64Encode("$token:$socket".toByteArray())
-        } else {
-            null
-        }
-
-        fun playerHeaders(): Map<String, String> = reqHeaders(pageUrl) + buildMap {
-            put("X-Requested-With", "XMLHttpRequest")
-            if (auth != null) put("Authorization", auth)
-            put("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            put("Accept", "*/*")
-            put("Origin", mainUrl)
-        }
-
-        val servers = doc.select(".episode-list button.btn-player").mapNotNull { button ->
+        val servers = embedDoc.select(".episode-list button.btn-player").mapNotNull { button ->
             val id = button.attr("data-id").trim()
             if (id.isEmpty() || id == "-1000000") return@mapNotNull null
             if (button.hasClass("vip")) return@mapNotNull null
@@ -659,20 +650,35 @@ class Sextb : MainAPI() {
         }
         if (servers.isEmpty()) return false
 
+        val tokenRegex = Regex("""(?:__pt|\bpt)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
+        val keyRegex = Regex("""(?:__pk|\bpk)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
+
+        fun playerHeaders(): Map<String, String> = reqHeaders(embedUrl) + mapOf(
+            "X-Requested-With" to "XMLHttpRequest",
+            "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept" to "*/*",
+            "Origin" to mainUrl
+        )
+
         var found = false
         val seen = mutableSetOf<String>()
 
         for ((label, episodeId) in servers) {
             try {
-                throttle()
+                // One POST per token: fetch the embed page again so pt/pk are fresh.
+                val fresh = fetchEmbed() ?: continue
+                val pt = tokenRegex.find(fresh.text)?.groupValues?.get(1) ?: continue
+                val pk = keyRegex.find(fresh.text)?.groupValues?.get(1) ?: continue
+
                 var body = app.post(
                     "$mainUrl/ajax/player",
                     headers = playerHeaders(),
-                    cookies = res.cookies,
+                    cookies = fresh.cookies,
                     data = mapOf(
                         "episode" to episodeId,
                         "filmId" to filmId,
-                        "pt" to pt.orEmpty()
+                        "pt" to pt,
+                        "ts" to ""
                     )
                 ).text
                 if (isRateLimited(body)) {
@@ -681,22 +687,22 @@ class Sextb : MainAPI() {
                     body = app.post(
                         "$mainUrl/ajax/player",
                         headers = playerHeaders(),
-                        cookies = res.cookies,
+                        cookies = fresh.cookies,
                         data = mapOf(
                             "episode" to episodeId,
                             "filmId" to filmId,
-                            "pt" to pt.orEmpty()
+                            "pt" to pt,
+                            "ts" to ""
                         )
                     ).text
                 }
 
                 val node = runCatching { mapper.readTree(body) }.getOrNull() ?: continue
                 val encrypted = node.path("player_enc").asText("")
-                node.path("next_pt").asText("").takeIf { it.isNotBlank() }?.let { pt = it }
-                node.path("next_pk").asText("").takeIf { it.isNotBlank() }?.let { pk = it }
 
-                if (encrypted.isBlank() || pk.isNullOrEmpty()) continue
-                val html = decryptPlayer(encrypted, pk.orEmpty())
+                // The reply is encrypted with the key of the token that was just sent.
+                if (encrypted.isBlank()) continue
+                val html = decryptPlayer(encrypted, pk)
                 val iframe = Regex("""src=\\?["'](https?://[^"'\\\s>]+)""")
                     .find(html)?.groupValues?.get(1)
                     ?.replace("\\/", "/")
@@ -706,23 +712,25 @@ class Sextb : MainAPI() {
                     // F4's player API now rejects non-browser clients with
                     // {"error":"Please disable your ad blocker to watch this video."} (403),
                     // so a miss here is expected; the other servers still resolve.
-                    if (resolveF4(iframe, label, pageUrl, seen, callback)) found = true
+                    if (resolveF4(iframe, label, embedUrl, seen, callback)) found = true
                 } else {
+                    var serverFound = false
                     val collected = mutableListOf<ExtractorLink>()
-                    val ok = loadExtractor(iframe, pageUrl, subtitleCallback) { collected.add(it) }
+                    val ok = loadExtractor(iframe, embedUrl, subtitleCallback) { collected.add(it) }
                     collected.forEach { link ->
-                        if (emitLink(label, link, seen, callback)) found = true
+                        if (emitLink(label, link, seen, callback)) serverFound = true
                     }
-                    if (!ok && collected.isNotEmpty()) found = true
+                    if (!ok && collected.isNotEmpty()) serverFound = true
                     // DoodStream clones (playmogo.com and friends) are not matched by the
                     // bundled extractors, so resolve their pass_md5 handshake directly.
-                    if (collected.isEmpty() && resolveDood(iframe, label, pageUrl, seen, callback)) {
-                        found = true
+                    if (collected.isEmpty() && resolveDood(iframe, label, embedUrl, seen, callback)) {
+                        serverFound = true
                     }
                     // filemoon/vidhide players keep their sources behind a packer.
-                    if (!found && resolvePacked(iframe, label, pageUrl, seen, callback)) {
-                        found = true
+                    if (!serverFound && resolvePacked(iframe, label, embedUrl, seen, callback)) {
+                        serverFound = true
                     }
+                    if (serverFound) found = true
                 }
             } catch (e: Exception) {
                 Log.d(name, "server $label failed: ${e.message}")
