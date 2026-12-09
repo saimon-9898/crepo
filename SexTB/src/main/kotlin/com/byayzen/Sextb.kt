@@ -653,9 +653,11 @@ class Sextb : MainAPI() {
         suspend fun fetchEmbed() = runCatching {
             throttle()
             var page = app.get(embedUrl, headers = reqHeaders(pageUrl))
-            if (isRateLimited(page.text)) {
-                delay(6000)
+            var attempt = 0
+            while (isRateLimited(page.text) && attempt < 2) {
+                delay(6000L shl attempt)
                 throttle()
+                attempt++
                 page = app.get(embedUrl, headers = reqHeaders(pageUrl))
             }
             page
@@ -683,10 +685,13 @@ class Sextb : MainAPI() {
         // broken server that resolves early bricks playback even when a later one works. Try the
         // servers that actually serve media first (FL and DD answer; F4 is ad-gated and SW is a
         // JS challenge), and only emit links that respond.
+        // DD answers with a plain progressive MP4, which every player handles without a proxy;
+        // FL needs an HLS playlist rewrite. Emit the safest server first, since the player starts
+        // on the first link it receives.
         val preferred = servers.sortedBy { (label, _) ->
             when {
-                label.equals("FL", ignoreCase = true) -> 0
-                label.equals("DD", ignoreCase = true) -> 1
+                label.equals("DD", ignoreCase = true) -> 0
+                label.equals("FL", ignoreCase = true) -> 1
                 else -> 2
             }
         }
@@ -723,9 +728,12 @@ class Sextb : MainAPI() {
                         "ts" to ""
                     )
                 ).text
-                if (isRateLimited(body)) {
-                    delay(6000)
+                var rateLimitAttempt = 0
+                while (isRateLimited(body) && rateLimitAttempt < 2) {
+                    delay(6000L shl rateLimitAttempt)
                     throttle()
+                    rateLimitAttempt++
+                    Log.d(name, "player reply rate limited for $label, retry $rateLimitAttempt")
                     body = app.post(
                         "$mainUrl/ajax/player",
                         headers = playerHeaders(),
@@ -782,17 +790,18 @@ class Sextb : MainAPI() {
                 outcomes[label] = false
             }
         }
-        if (!found) {
-            // Nothing playable: expose the per-server outcome where it is visible without a
-            // debugger. The subtitle menu shows the track label even on the error screen.
-            runCatching {
-                subtitleCallback(
-                    SubtitleFile(
-                        url = "$mainUrl/e/sexTB-diagnostics",
-                        lang = outcomes.entries.joinToString(" ") { "${it.key}=${if (it.value) "ok" else "none"}" }
-                    )
+        // Expose the per-server outcome where it is visible without a debugger: the subtitle
+        // menu shows the track label. Emitted on every call so a half-working run is diagnosable
+        // too, not only the total failures.
+        runCatching {
+            subtitleCallback(
+                SubtitleFile(
+                    url = "$mainUrl/e/sexTB-diagnostics",
+                    lang = "Diag: " + outcomes.entries.joinToString(" ") {
+                        "${it.key}=${if (it.value) "ok" else "none"}"
+                    }
                 )
-            }
+            )
         }
         return found
     }
@@ -860,11 +869,42 @@ class Sextb : MainAPI() {
                 }
                 if (valid && value < keys.size && keys[value].isNotEmpty()) keys[value] else token.value
             }
-            val hls = PACKER_HLS_REGEX.find(decoded)?.value
-            val mp4 = PACKER_MP4_REGEX.find(decoded)?.value
-            val url = hls ?: mp4 ?: return false
+            val hls = PACKER_HLS_REGEX.findAll(decoded).map { it.value }.toList()
+            val mp4 = PACKER_MP4_REGEX.findAll(decoded).map { it.value }.toList()
+            // The packer usually holds both a ".txt" master and a real ".m3u8" one. A playlist
+            // without a standard suffix is misdetected by most players (and needs a rewriting
+            // proxy), so take the ".m3u8" form when the player offers it.
+            val candidates = hls.sortedBy { url ->
+                when {
+                    url.substringBefore('?').endsWith(".m3u8", ignoreCase = true) -> 0
+                    else -> 1
+                }
+            } + mp4
+            val url = candidates.firstOrNull() ?: return false
             val origin = URI(iframe).let { "${it.scheme}://${it.host}" }
             val type = if (url.contains(".mp4")) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+            if (type == ExtractorLinkType.M3U8) {
+                // A master playlist hides the real renditions; publish the renditions instead so
+                // the player gets a plain, unambiguous HLS URL with a known quality.
+                val variants = runCatching { fetchVariants(url, "$origin/") }.getOrElse { emptyList() }
+                if (variants.isNotEmpty()) {
+                    var emitted = false
+                    variants.forEach { (height, variantUrl) ->
+                        if (emitRaw(
+                                label,
+                                "$label · ${height}p",
+                                variantUrl,
+                                ExtractorLinkType.M3U8,
+                                "$origin/",
+                                height,
+                                seen,
+                                callback
+                            )
+                        ) emitted = true
+                    }
+                    if (emitted) return true
+                }
+            }
             emitRaw(
                 label,
                 label,
