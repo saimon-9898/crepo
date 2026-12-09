@@ -21,6 +21,9 @@ class Sextb : MainAPI() {
 
     private val mapper = ObjectMapper()
 
+    /** Characters DoodStream's `makePlay()` uses for the random part of a playable URL. */
+    private val DOOD_RANDOM_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
     private val userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -607,16 +610,36 @@ class Sextb : MainAPI() {
 
         val token = doc.selectFirst("meta#token, meta[name=_token]")?.attr("value")
         val socket = doc.selectFirst("meta#socket, meta[name=_socket]")?.attr("value")
-        val filmId = Regex("""var filmId\s*=\s*(\d+)""").find(res.text)?.groupValues?.get(1)
-        var pt = Regex("""__pt\s*=\s*['"](.*?)['"]""").find(res.text)?.groupValues?.get(1)
-        var pk = Regex("""__pk\s*=\s*['"](.*?)['"]""").find(res.text)?.groupValues?.get(1)
+        val filmId = Regex("""(?:var\s+filmId|data-film|"filmId")\s*[=:]\s*["']?(\d+)""")
+            .find(res.text)?.groupValues?.get(1)
+        // The player page ships its token pair inline as `var pt = "...", pk = "..."`.
+        // Older layouts used __pt/__pk, so accept both spellings: a markup change must
+        // not silently kill every link again.
+        var pt = Regex("""(?:__pt|\bpt)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
+            .find(res.text)?.groupValues?.get(1)
+        var pk = Regex("""(?:__pk|\bpk)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
+            .find(res.text)?.groupValues?.get(1)
 
-        if (token.isNullOrEmpty() || socket.isNullOrEmpty() || filmId == null || pt == null) {
-            Log.e(name, "player metadata missing")
+        if (filmId == null) {
+            Log.e(name, "player metadata missing: filmId")
             return false
         }
 
-        val auth = "Basic " + base64Encode("$token:$socket".toByteArray())
+        // The basic-auth pair is optional: /ajax/player answers the POST without it.
+        val auth = if (!token.isNullOrEmpty() && !socket.isNullOrEmpty()) {
+            "Basic " + base64Encode("$token:$socket".toByteArray())
+        } else {
+            null
+        }
+
+        fun playerHeaders(): Map<String, String> = reqHeaders(pageUrl) + buildMap {
+            put("X-Requested-With", "XMLHttpRequest")
+            if (auth != null) put("Authorization", auth)
+            put("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            put("Accept", "*/*")
+            put("Origin", mainUrl)
+        }
+
         val servers = doc.select(".episode-list button.btn-player").mapNotNull { button ->
             val id = button.attr("data-id").trim()
             if (id.isEmpty() || id == "-1000000") return@mapNotNull null
@@ -634,13 +657,7 @@ class Sextb : MainAPI() {
                 throttle()
                 var body = app.post(
                     "$mainUrl/ajax/player",
-                    headers = reqHeaders(pageUrl) + mapOf(
-                        "X-Requested-With" to "XMLHttpRequest",
-                        "Authorization" to auth,
-                        "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
-                        "Accept" to "*/*",
-                        "Origin" to mainUrl
-                    ),
+                    headers = playerHeaders(),
                     cookies = res.cookies,
                     data = mapOf(
                         "episode" to episodeId,
@@ -653,13 +670,7 @@ class Sextb : MainAPI() {
                     throttle()
                     body = app.post(
                         "$mainUrl/ajax/player",
-                        headers = reqHeaders(pageUrl) + mapOf(
-                            "X-Requested-With" to "XMLHttpRequest",
-                            "Authorization" to auth,
-                            "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
-                            "Accept" to "*/*",
-                            "Origin" to mainUrl
-                        ),
+                        headers = playerHeaders(),
                         cookies = res.cookies,
                         data = mapOf(
                             "episode" to episodeId,
@@ -682,6 +693,9 @@ class Sextb : MainAPI() {
                     ?: continue
 
                 if (iframe.contains("f4s")) {
+                    // F4's player API now rejects non-browser clients with
+                    // {"error":"Please disable your ad blocker to watch this video."} (403),
+                    // so a miss here is expected; the other servers still resolve.
                     if (resolveF4(iframe, label, pageUrl, seen, callback)) found = true
                 } else {
                     val collected = mutableListOf<ExtractorLink>()
@@ -690,6 +704,11 @@ class Sextb : MainAPI() {
                         if (emitLink(label, link, seen, callback)) found = true
                     }
                     if (!ok && collected.isNotEmpty()) found = true
+                    // DoodStream clones (playmogo.com and friends) are not matched by the
+                    // bundled extractors, so resolve their pass_md5 handshake directly.
+                    if (collected.isEmpty() && resolveDood(iframe, label, pageUrl, seen, callback)) {
+                        found = true
+                    }
                 }
             } catch (e: Exception) {
                 Log.d(name, "server $label failed: ${e.message}")
@@ -725,6 +744,55 @@ class Sextb : MainAPI() {
             emitted = true
         }
         return emitted
+    }
+
+    /**
+     * Resolves one of the DoodStream clones the site embeds (playmogo.com, and the whole
+     * dood/ds2play family). They expose a `/pass_md5/<id>/<token>` endpoint that returns a
+     * CDN base path; the playable file is that base plus a random suffix and the token,
+     * exactly like the player page builds it in `makePlay()`.
+     */
+    private suspend fun resolveDood(
+        iframe: String,
+        label: String,
+        referer: String,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        return try {
+            throttle()
+            val page = app.get(iframe, referer = referer, headers = reqHeaders(referer)).text
+            val passPath = Regex("""/pass_md5/[^"'\s)\\]+""").find(page)?.value ?: return false
+            val origin = URI(iframe).let { "${it.scheme}://${it.host}" }
+            val playToken = passPath.substringAfterLast('/')
+            throttle()
+            val base = app.get(
+                "$origin$passPath",
+                referer = iframe,
+                headers = reqHeaders(iframe) + mapOf(
+                    "X-Requested-With" to "XMLHttpRequest",
+                    "Accept" to "*/*"
+                )
+            ).text.trim()
+            if (!base.startsWith("http")) return false
+            val random = (1..10)
+                .map { DOOD_RANDOM_CHARS.random() }
+                .joinToString("")
+            val url = base + random + "?token=" + playToken + "&expiry=" + System.currentTimeMillis()
+            emitRaw(
+                label,
+                label,
+                url,
+                ExtractorLinkType.VIDEO,
+                "$origin/",
+                Qualities.Unknown.value,
+                seen,
+                callback
+            )
+        } catch (e: Exception) {
+            Log.d(name, "dood resolve failed: ${e.message}")
+            false
+        }
     }
 
     private suspend fun emitLink(
