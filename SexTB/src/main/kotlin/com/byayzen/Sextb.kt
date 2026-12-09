@@ -43,6 +43,10 @@ class Sextb : MainAPI() {
             text.contains("rate limits users", ignoreCase = true)
 
     private suspend fun getDoc(url: String, referer: String? = null): Document? {
+        val now = System.currentTimeMillis()
+        synchronized(docCache) {
+            docCache[url]?.let { (at, doc) -> if (now - at < docTtl) return doc }
+        }
         throttle()
         var text = try {
             app.get(url, headers = reqHeaders(referer)).text
@@ -61,30 +65,14 @@ class Sextb : MainAPI() {
                 return null
             }
         }
-        return runCatching { org.jsoup.Jsoup.parse(text, url) }.getOrNull()
-    }
-
-    // The home page and the genres page are fetched by several entry points; keep
-    // them for a few minutes instead of re-downloading them every time.
-    private suspend fun cachedDoc(url: String): Document? {
-        val now = System.currentTimeMillis()
-        val hit = when (url) {
-            mainUrl -> homeCache
-            "$mainUrl/genres" -> genresCache
-            else -> null
-        }
-        if (hit != null && now - hit.first < cacheTtl) return hit.second
-        val doc = getDoc(url) ?: return null
-        when (url) {
-            mainUrl -> homeCache = now to doc
-            "$mainUrl/genres" -> genresCache = now to doc
-        }
+        val doc = runCatching { org.jsoup.Jsoup.parse(text, url) }.getOrNull() ?: return null
+        synchronized(docCache) { docCache[url] = System.currentTimeMillis() to doc }
         return doc
     }
 
     override var sequentialMainPage = true
-    override var sequentialMainPageDelay = 900L
-    override var sequentialMainPageScrollDelay = 900L
+    override var sequentialMainPageDelay = 250L
+    override var sequentialMainPageScrollDelay = 250L
 
     override val mainPage = mainPageOf(
         "#section:viewed_day" to "Top Viewed (Day)",
@@ -120,12 +108,12 @@ class Sextb : MainAPI() {
         val items: List<SearchResponse> = when {
             data.startsWith("#section:") -> {
                 val id = data.substringAfter("#section:")
-                val doc = cachedDoc(mainUrl) ?: return null
+                val doc = getDoc(mainUrl) ?: return null
                 doc.select("#$id .tray-item").mapNotNull { it.toMovieCard() }
             }
 
             data.endsWith("/genres") -> {
-                val doc = cachedDoc(data) ?: return null
+                val doc = getDoc(data) ?: return null
                 doc.select(".gx-item").mapNotNull { it.toEntityCard() }.distinctBy { it.url }
             }
 
@@ -952,7 +940,7 @@ class Sextb : MainAPI() {
     private suspend fun ensureGenreIndex() {
         if (genreIndex != null) return
         try {
-            val doc = cachedDoc("$mainUrl/genres") ?: return
+            val doc = getDoc("$mainUrl/genres") ?: return
             // The popular tiles are anchors (.gx-tile.gx-item); the full A-Z list are
             // li.gx-item wrappers. Both carry a genre link and a display name.
             genreIndex = doc.select(".gx-item").mapNotNull { el ->
@@ -1177,13 +1165,13 @@ class Sextb : MainAPI() {
         @Volatile
         private var lastRequest = 0L
 
-        private const val cacheTtl = 10 * 60 * 1000L
+        private const val docTtl = 5 * 60 * 1000L
 
-        @Volatile
-        private var homeCache: Pair<Long, Document>? = null
-
-        @Volatile
-        private var genresCache: Pair<Long, Document>? = null
+        // Small LRU of fetched pages so repeated entry points (sections, tags,
+        // re-opened pages) never download the same page twice.
+        private val docCache = object : LinkedHashMap<String, Pair<Long, Document>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, Document>>?) = size > 60
+        }
 
         @Volatile
         private var genreIndex: Map<String, String>? = null
