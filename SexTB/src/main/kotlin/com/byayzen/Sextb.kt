@@ -650,6 +650,18 @@ class Sextb : MainAPI() {
         }
         if (servers.isEmpty()) return false
 
+        // The player starts whichever link arrives first and never switches away from it, so a
+        // broken server that resolves early bricks playback even when a later one works. Try the
+        // servers that actually serve media first (FL and DD answer; F4 is ad-gated and SW is a
+        // JS challenge), and only emit links that respond.
+        val preferred = servers.sortedBy { (label, _) ->
+            when {
+                label.equals("FL", ignoreCase = true) -> 0
+                label.equals("DD", ignoreCase = true) -> 1
+                else -> 2
+            }
+        }
+
         val tokenRegex = Regex("""(?:__pt|\bpt)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
         val keyRegex = Regex("""(?:__pk|\bpk)\s*=\s*['"]([0-9a-fA-F]{16,})['"]""")
 
@@ -662,8 +674,9 @@ class Sextb : MainAPI() {
 
         var found = false
         val seen = mutableSetOf<String>()
+        val outcomes = LinkedHashMap<String, Boolean>()
 
-        for ((label, episodeId) in servers) {
+        for ((label, episodeId) in preferred) {
             try {
                 // One POST per token: fetch the embed page again so pt/pk are fresh.
                 val fresh = fetchEmbed() ?: continue
@@ -708,11 +721,12 @@ class Sextb : MainAPI() {
                     ?.replace("\\/", "/")
                     ?: continue
 
+                var resolved = false
                 if (iframe.contains("f4s")) {
                     // F4's player API now rejects non-browser clients with
                     // {"error":"Please disable your ad blocker to watch this video."} (403),
                     // so a miss here is expected; the other servers still resolve.
-                    if (resolveF4(iframe, label, embedUrl, seen, callback)) found = true
+                    if (resolveF4(iframe, label, embedUrl, seen, callback)) resolved = true
                 } else {
                     var serverFound = false
                     val collected = mutableListOf<ExtractorLink>()
@@ -730,10 +744,25 @@ class Sextb : MainAPI() {
                     if (!serverFound && resolvePacked(iframe, label, embedUrl, seen, callback)) {
                         serverFound = true
                     }
-                    if (serverFound) found = true
+                    if (serverFound) resolved = true
                 }
+                if (resolved) found = true
+                outcomes[label] = resolved
             } catch (e: Exception) {
                 Log.d(name, "server $label failed: ${e.message}")
+                outcomes[label] = false
+            }
+        }
+        if (!found) {
+            // Nothing playable: expose the per-server outcome where it is visible without a
+            // debugger. The subtitle menu shows the track label even on the error screen.
+            runCatching {
+                subtitleCallback(
+                    SubtitleFile(
+                        url = "$mainUrl/e/sexTB-diagnostics",
+                        lang = outcomes.entries.joinToString(" ") { "${it.key}=${if (it.value) "ok" else "none"}" }
+                    )
+                )
             }
         }
         return found
@@ -906,6 +935,27 @@ class Sextb : MainAPI() {
         return emitRaw(label, "$label · $suffix", url, kind, link.referer, link.quality, seen, callback, link.headers)
     }
 
+    /**
+     * Cheap ranged request that decides whether [url] is actually servable. Extractor output is
+     * not trustworthy on this site: several players answer an iframe but hand out a playlist
+     * that is gone, and the app starts the first link it receives and never retries.
+     */
+    private suspend fun probeMedia(
+        url: String,
+        referer: String?,
+        extraHeaders: Map<String, String>?
+    ): Int {
+        return try {
+            val headers = reqHeaders(referer).toMutableMap()
+            extraHeaders?.let { headers.putAll(it) }
+            headers["Range"] = "bytes=0-1"
+            app.get(url, headers = headers, timeout = 15_000L).code
+        } catch (e: Exception) {
+            Log.d(name, "probe failed url=${url.take(120)} error=${e.message}")
+            -1
+        }
+    }
+
     private suspend fun emitRaw(
         source: String,
         displayName: String,
@@ -917,7 +967,13 @@ class Sextb : MainAPI() {
         callback: (ExtractorLink) -> Unit,
         extraHeaders: Map<String, String>? = null
     ): Boolean {
-        if (url.isBlank() || !seen.add(url)) return false
+        if (url.isBlank()) return false
+        val status = probeMedia(url, referer, extraHeaders)
+        if (status !in 200..299) {
+            Log.d(name, "skip unplayable link source=$source status=$status url=${url.take(120)}")
+            return false
+        }
+        if (!seen.add(url)) return false
         val link = newExtractorLink(
             source = source,
             name = displayName,
