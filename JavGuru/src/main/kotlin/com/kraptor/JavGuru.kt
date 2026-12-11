@@ -28,9 +28,13 @@ class JavGuru : MainAPI() {
 
     private val mainHeaders = mapOf(
         "User-Agent" to userAgent,
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         "Accept-Language" to "en-US,en;q=0.9",
         "Referer" to "$mainUrl/",
+        "Cache-Control" to "max-age=0",
+        "Sec-Ch-Ua" to "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+        "Sec-Ch-Ua-Mobile" to "?0",
+        "Sec-Ch-Ua-Platform" to "\"Windows\"",
         "Upgrade-Insecure-Requests" to "1"
     )
 
@@ -60,18 +64,35 @@ class JavGuru : MainAPI() {
         lastRequest = System.currentTimeMillis()
     }
 
-    private fun isRateLimited(text: String): Boolean =
-        text.contains("Too Many Requests", ignoreCase = true) ||
-            text.contains("Access Restricted", ignoreCase = true) ||
-            text.contains("rate limits users", ignoreCase = true) ||
-            text.contains("Just a moment...", ignoreCase = true)
+    /**
+     * A page only counts as rate-limited when it isn't a normal content page AND
+     * carries block markers. jav.guru embeds a wpDiscuz dictionary containing
+     * "Too many requests. Please slow down." on every article, so naive matching
+     * would flag every page.
+     */
+    private fun isRateLimited(text: String): Boolean {
+        val lower = text.lowercase()
+        val realContent = Regex("""<h1[ >]""").containsMatchIn(text) ||
+            lower.contains("inside-article") ||
+            lower.contains("actress-page") ||
+            lower.contains("wp-content")
+        if (realContent) return false
+        return lower.contains("too many requests") ||
+            lower.contains("access restricted") ||
+            lower.contains("rate limits users") ||
+            lower.contains("just a moment...") ||
+            lower.contains("cf-browser-verification") ||
+            lower.contains("challenge-platform") ||
+            lower.contains("attention required! | cloudflare")
+    }
 
     private suspend fun getText(url: String, referer: String? = null): String? {
         var attempt = 0
         while (attempt < 2) {
             throttle()
+            val headers = mainHeaders + mapOf("Referer" to (referer ?: "$mainUrl/"))
             val text = try {
-                app.get(url, headers = reqHeaders(referer)).text
+                app.get(url, headers = headers).text
             } catch (e: Exception) {
                 Log.e(name, "request failed $url: ${e.message}")
                 return null
@@ -95,10 +116,33 @@ class JavGuru : MainAPI() {
     }
 
     private fun pageUrl(url: String, page: Int): String {
-        val clean = url.substringBefore("?").substringBefore("#")
+        val frag = url.substringBefore("#")
+        val query = frag.substringAfter("?", "").let { if (it.isEmpty()) "" else "?$it" }
+        val base = frag.substringBefore("?")
             .replace(Regex("""/page/\d+/?$"""), "")
             .trimEnd('/')
-        return if (page <= 1) clean else "$clean/page/$page/"
+        return if (page <= 1) base + query else "$base/page/$page/$query"
+    }
+
+    /** Merge/override query params; null removes. Values are already query-safe. */
+    private fun withQuery(
+        url: String,
+        params: Map<String, String?>,
+        removeKeys: Set<String> = emptySet()
+    ): String {
+        val noFrag = url.substringBefore("#")
+        val pathPart = noFrag.substringBefore("?").replace(Regex("""/page/\d+/?$"""), "").trimEnd('/')
+        val existing = LinkedHashMap<String, String>()
+        noFrag.substringAfter("?", "").takeIf { it.isNotEmpty() }?.split('&')?.forEach { pair ->
+            val k = pair.substringBefore("=")
+            val v = pair.substringAfter("=", "")
+            if (k.isNotEmpty()) existing[k] = v
+        }
+        removeKeys.forEach { existing.remove(it) }
+        existing.remove("paged")
+        params.forEach { (k, v) -> if (v == null) existing.remove(k) else existing[k] = v }
+        val query = existing.entries.joinToString("&") { (k, v) -> if (v.isEmpty()) k else "$k=$v" }
+        return if (query.isEmpty()) pathPart else "$pathPart?$query"
     }
 
     private fun currentPage(url: String): Int =
@@ -115,6 +159,7 @@ class JavGuru : MainAPI() {
 
     override val mainPage = mainPageOf(
         "$mainUrl/" to "Latest",
+        "$mainUrl/jav-actress-list/" to "Actress List",
         "$mainUrl/random" to "Random",
         "$mainUrl/most-watched-rank" to "Most Watched",
         "$mainUrl/category/jav-uncensored" to "Uncensored",
@@ -145,6 +190,18 @@ class JavGuru : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val dataUrl = request.data
+
+        // Actress directory (/jav-actress-list/): render actress cards, paginated.
+        if (isActressList(dataUrl)) {
+            val url = if (page == 1) dataUrl else pageUrl(dataUrl, page)
+            val document = getDoc(url) ?: return newHomePageResponse(request.name, emptyList())
+            val items = collectActressCards(document)
+            return newHomePageResponse(
+                HomePageList(request.name, items, isHorizontalImages = true),
+                hasNextPage(document, url)
+            )
+        }
+
         val isRandom = dataUrl.contains("random", ignoreCase = true)
         val url = when {
             isRandom -> "${mainUrl.removeSuffix("/")}/page/${Random.nextInt(1, 5710)}/"
@@ -206,6 +263,7 @@ class JavGuru : MainAPI() {
         return try {
             when {
                 isProfileUrl(clean) -> loadProfile(clean)
+                isActressList(clean) -> loadActressList(clean)
                 isListingUrl(clean) -> loadListing(clean)
                 else -> loadMovie(clean)
             }
@@ -220,8 +278,8 @@ class JavGuru : MainAPI() {
     private suspend fun loadMovie(url: String): LoadResponse? {
         val document = getDoc(url) ?: return null
 
-        val title = document.selectFirst("h1.tit1")?.text()?.trim()
-            ?: document.selectFirst("h1")?.text()?.trim()
+        val title = document.selectFirst("h1.tit1")?.text()?.trim()?.ifBlank { null }
+            ?: document.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
             ?: return null
 
         val poster = fixUrlNull(
@@ -229,8 +287,12 @@ class JavGuru : MainAPI() {
                 ?: document.selectFirst("meta[property=og:image]")?.attr("content")
         )
 
-        val description = document.select("div.wp-content p:not(:has(img))")
-            .joinToString(" ") { it.text() }
+        val description = runCatching {
+            document.select("div.wp-content p:not(:has(img))").map { it.text() }.joinToString(" ")
+                .ifEmpty {
+                    document.selectFirst("div.wp-content")?.select("p")?.map { it.text() }?.joinToString(" ").orEmpty()
+                }
+        }.getOrDefault("")
             .replace(Regex("\\s+"), " ")
             .trim()
             .ifBlank { null }
@@ -240,27 +302,29 @@ class JavGuru : MainAPI() {
             ?.ownText()?.trim()?.substringBefore("-")?.toIntOrNull()
             ?: Regex("""(\d{4})""").find(infoContainer.text())?.groupValues?.get(1)?.toIntOrNull()
 
-        val tags = buildList {
+        val tagSet = buildList {
             addAll(document.select("li.w1 a[rel=tag]").map { it.text().trim() })
             addAll(infoContainer.select("a[rel=category tag]").map { it.text().trim() })
             infoContainer.selectFirst("a[href*=/maker/]")?.text()?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { add("Studio: $it") }
             infoContainer.selectFirst("a[href*=/studio/]")?.text()?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { add("Label: $it") }
-        }.filter { it.isNotEmpty() }.distinct()
+        }.filter { it.isNotEmpty() }.toMutableList()
 
         val profileLinks = infoContainer.select("a[href*=/actress/], a[href*=/actor/]")
         val actorNames = profileLinks.map { it.text().trim() }.filter { it.isNotEmpty() }.distinct()
         val actors = actorNames.map { Actor(it) }
+        // Actress/actor name(s) are visible in the genre/tags area; clicking a
+        // recommendation card opens her profile with every video of hers.
+        tagSet.addAll(actorNames)
 
         val recommendations = mutableListOf<SearchResponse>()
         profileLinks.forEach { link ->
             val profileUrl = fixUrlNull(link.attr("href")) ?: return@forEach
             val profileName = link.text().trim().ifEmpty { return@forEach }
             actressCache[profileName.lowercase()] = profileUrl
-            val kind = if (profileUrl.contains("/actress/")) "Actress" else "Actor"
             recommendations.add(
-                newTvSeriesSearchResponse("$kind: $profileName", profileUrl, TvType.NSFW) {}
+                newTvSeriesSearchResponse(profileName, profileUrl, TvType.NSFW) {}
             )
         }
 
@@ -283,7 +347,7 @@ class JavGuru : MainAPI() {
             this.posterHeaders = mainHeaders
             this.plot = description
             this.year = year
-            this.tags = tags
+            this.tags = tagSet.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
             this.recommendations = recommendations.distinctBy { it.url }.filter { it.url != url }
             if (actors.isNotEmpty()) addActors(actors)
         }
@@ -299,6 +363,40 @@ class JavGuru : MainAPI() {
         val name = doc.select("h1").firstOrNull()?.text()?.trim()
             ?.substringBefore(" (")?.trim()?.ifEmpty { null }
             ?: return null
+
+        // Profile facts: Age, G-Cup -> /cup-size/g, height, unique video count.
+        val pills = doc.select(".cp-stat-pill").map { it.text().trim() }.filter { it.isNotEmpty() }
+        val age = Regex("""Age:\s*(\d+)""", RegexOption.IGNORE_CASE).find(pills.joinToString(" "))
+            ?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""Age:\s*(\d+)""", RegexOption.IGNORE_CASE).find(doc.text())?.groupValues?.get(1)?.toIntOrNull()
+        val cupAnchor = doc.selectFirst("a.cp-stat-pill[href*=/cup-size/]")
+        val cupLabel = cupAnchor?.text()?.trim()?.ifEmpty { null }
+        val cupUrl = cupAnchor?.attr("href")?.takeIf { it.isNotBlank() }?.let { fixUrl(it) }
+        val height = pills.firstOrNull { Regex("""\d+\s*cm""").containsMatchIn(it) }
+        val uniqueVideos = Regex("""(\d+)\s*Unique Videos""", RegexOption.IGNORE_CASE).find(doc.text())
+            ?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""\((\d+)\)""").find(doc.selectFirst("h1")?.text().orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+
+        // Site-rendered filter + sort widgets (combinable query params on this profile).
+        val filterOpts = doc.select("#filter-container [data-type=filter]").mapNotNull { el ->
+            val key = el.attr("data-key").trim()
+            val value = el.attr("data-value").trim()
+            val label = el.text().trim()
+            if (key.isEmpty() || key == "clear" || value.isEmpty() || label.isEmpty()) null
+            else FilterOption(key, value, label)
+        }.distinctBy { it.key + "=" + it.value }
+
+        val sortOpts = doc.select("#filter-container [data-type=sort]").mapNotNull { el ->
+            val raw = el.attr("data-value").trim()
+            val label = el.text().trim()
+            if (raw.isEmpty() || label.isEmpty()) null else {
+                val params = raw.split('&').mapNotNull { p ->
+                    val k = p.substringBefore("="); val v = p.substringAfter("=", "")
+                    if (k.isEmpty()) null else k to v
+                }.toMap()
+                if (params.isEmpty()) null else SortOption(params, label)
+            }
+        }.distinctBy { it.params.entries.joinToString("&") }
 
         val allCards = LinkedHashMap<String, SearchResponse>()
         fun collect(document: Document): Int {
@@ -327,6 +425,7 @@ class JavGuru : MainAPI() {
         }
 
         val recommendations = mutableListOf<SearchResponse>()
+        // Next Page (keeps any applied filter/sort query).
         if (hasNextPage(doc, pageUrl(base, page))) {
             recommendations.add(
                 newTvSeriesSearchResponse("Next Page", pageUrl(base, page + 1), TvType.NSFW) {
@@ -334,16 +433,94 @@ class JavGuru : MainAPI() {
                 }
             )
         }
+        // Cup size shown on the profile (e.g. G-Cup -> /cup-size/g/).
+        if (cupUrl != null) {
+            recommendations.add(
+                newTvSeriesSearchResponse(cupLabel ?: "Cup size", cupUrl, TvType.NSFW) {
+                    this.posterUrl = poster
+                }
+            )
+        }
+        // Filter & sort shortcuts read off the source; combinable with currently
+        // applied query params, exactly like the source's own filter sheet.
+        val clearUrl = withQuery(base, emptyMap(), setOf("genre", "cast"))
+        if (clearUrl != base) {
+            recommendations.add(newTvSeriesSearchResponse("All (Clear Filter)", clearUrl, TvType.NSFW) { this.posterUrl = poster })
+        }
+        filterOpts.take(30).forEach { opt ->
+            val target = withQuery(base, mapOf(opt.key to opt.value))
+            recommendations.add(newTvSeriesSearchResponse("Filter: ${opt.label}", target, TvType.NSFW) { this.posterUrl = poster })
+        }
+        sortOpts.forEach { opt ->
+            val target = withQuery(base, opt.params.mapValues { it.value })
+            recommendations.add(newTvSeriesSearchResponse("Sort: ${opt.label}", target, TvType.NSFW) { this.posterUrl = poster })
+        }
 
-        val isActress = url.contains("/actress/")
+        val profileTags = buildList {
+            add(name)
+            cupLabel?.let { add(it) }
+            height?.let { add(it) }
+            age?.let { add("Age $it") }
+        }.filter { it.isNotEmpty() }.distinct()
+
         return newTvSeriesLoadResponse(name, base, TvType.NSFW, episodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = poster
-            this.plot = "$name · ${cards.size} videos on this page/profile. Tap a video to see all servers and qualities."
-            this.tags = listOf(if (isActress) "Actress: $name" else "Actor: $name")
-            this.recommendations = recommendations
+            this.plot = buildString {
+                append("$name · ${cards.size} videos loaded")
+                uniqueVideos?.let { append(" · $it unique videos on the profile") }
+                age?.let { append(" · age $it") }
+                cupLabel?.let { append(" · $it") }
+                height?.let { append(" · $it") }
+                append(". Every page of hers is included; tap any video for all servers and qualities.")
+            }
+            this.tags = profileTags
+            this.recommendations = recommendations.distinctBy { it.url }.filter { it.url != url }
         }
     }
+
+    /** Actress directory (`/jav-actress-list/`): one TvSeries card per actress. */
+    private suspend fun loadActressList(url: String): LoadResponse? {
+        val base = url.substringBefore("#")          // actual current page URL (incl. /page/N/)
+        val doc = getDoc(base) ?: return null
+
+        val items = collectActressCards(doc)
+        val poster = items.firstOrNull()?.posterUrl
+
+        val recommendations = mutableListOf<SearchResponse>()
+        if (hasNextPage(doc, base)) {
+            recommendations.add(
+                newTvSeriesSearchResponse("Next Page", pageUrl(base, currentPage(base) + 1), TvType.NSFW) {
+                    this.posterUrl = poster
+                }
+            )
+        }
+
+        return newTvSeriesLoadResponse("Actress List", base, TvType.NSFW, emptyList()) {
+            this.posterUrl = poster
+            this.plot = "Browse actresses. Tap an actress to open her profile with every video of hers."
+            this.recommendations = recommendations + items
+        }
+    }
+
+    private fun collectActressCards(doc: Document): List<SearchResponse> {
+        return doc.select("div.actress-box").mapNotNull { box ->
+            val a = box.selectFirst("a[href*=/actress/]") ?: return@mapNotNull null
+            val profileUrl = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
+            val name = box.selectFirst(".actrees-name")?.text()?.trim()?.ifEmpty { null }
+                ?: box.selectFirst("img")?.attr("alt")?.trim()?.ifEmpty { null }
+                ?: return@mapNotNull null
+            val poster = fixUrlNull(box.selectFirst("img")?.attr("src"))
+            val videoCount = Regex("""(\d+)\s*videos""", RegexOption.IGNORE_CASE).find(box.text())
+                ?.groupValues?.get(1)
+            val displayName = if (videoCount != null) "$name · $videoCount videos" else name
+            newTvSeriesSearchResponse(displayName, profileUrl, TvType.NSFW) {
+                this.posterUrl = poster
+                this.posterHeaders = mainHeaders
+            }
+        }.distinctBy { it.url }
+    }
+
 
     private suspend fun loadListing(url: String): LoadResponse? {
         val base = pageUrl(url, 1)
@@ -749,9 +926,19 @@ class JavGuru : MainAPI() {
     private fun isListingUrl(url: String): Boolean {
         val path = url.substringBefore("?").substringBefore("#").trimEnd('/')
             .replace(Regex("""/page/\d+$"""), "").trimEnd('/')
-        return listOf("/category", "/tag", "/maker", "/studio").any { path.endsWith(it) } ||
-            Regex("""/(?:category|tag|maker|studio)/[^/]+$""").matches(path)
+        return listOf("/category", "/tag", "/maker", "/studio", "/cup-size").any { path.endsWith(it) } ||
+            Regex("""/(?:category|tag|maker|studio|cup-size)/[^/]+$""").matches(path)
     }
+
+    /** jav.guru/jav-actress-list/ (also /page/N/ + query variants). */
+    private fun isActressList(url: String): Boolean {
+        val path = url.substringBefore("?").substringBefore("#").trimEnd('/')
+            .replace(Regex("""/page/\d+$"""), "").trimEnd('/')
+        return path.endsWith("jav-actress-list")
+    }
+
+    private data class FilterOption(val key: String, val value: String, val label: String)
+    private data class SortOption(val params: Map<String, String>, val label: String)
 
     companion object {
         @Volatile

@@ -51,11 +51,18 @@ class Javseen : MainAPI() {
         lastRequest = System.currentTimeMillis()
     }
 
-    private fun isRateLimited(text: String): Boolean =
-        text.contains("Too Many Requests", ignoreCase = true) ||
-            text.contains("Access Restricted", ignoreCase = true) ||
-            text.contains("rate limits users", ignoreCase = true) ||
-            text.contains("Just a moment...", ignoreCase = true)
+    private fun isRateLimited(text: String): Boolean {
+        val lower = text.lowercase()
+        val realContent = Regex("""<h1[ >]""").containsMatchIn(text) ||
+            lower.contains("video-card") || lower.contains("inside-article") || lower.contains("wp-content")
+        if (realContent) return false
+        return lower.contains("too many requests") ||
+            lower.contains("access restricted") ||
+            lower.contains("rate limits users") ||
+            lower.contains("just a moment...") ||
+            lower.contains("cf-browser-verification") ||
+            lower.contains("challenge-platform")
+    }
 
     private suspend fun getDoc(url: String, referer: String? = null): Document? {
         val now = System.currentTimeMillis()
@@ -336,7 +343,7 @@ class Javseen : MainAPI() {
             this.posterUrl = poster
             this.plot = description
             this.year = year
-            this.tags = tags
+            this.tags = (tags + actorNames.toList()).distinct()
             this.duration = duration
             if (actors.isNotEmpty()) addActors(actors)
             this.recommendations = recommendations.distinctBy { it.url }.filter { it.url != url }

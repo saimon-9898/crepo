@@ -1,0 +1,118 @@
+# agent.md — CloudStream plugin repo (crepo) working memory
+
+Supervisor model: **Deepseek 4.1 flash free** (user-designated). Requested sub-agents (OpenCode
+Go / personal, free tier): **Beam free**, **Subq savant 1.4 free**, **Seaglass alpha free**,
+**Tidepool Alpha Free**, **hy4 flash free**, **Big Pickle free**. Divide independent work across
+agents; supervise, verify, integrate. Fall back to direct implementation if a worker is unavailable.
+
+## Project
+- Root: `/data/data/com.termux/files/home/crepo`. CloudStream extension repo. One plugin per
+  top-level dir; shared sources in `_ortak`. Build: `./gradlew :<Plugin>:make`. Publish on push
+  to `master` via GitHub Actions → generated `plugins.json` + `*.cs3` on `builds` branch.
+- Build offline locally with `--offline --no-daemon --no-watch-fs`, `-q`, `--project-cache-dir`
+  under `/data/data/com.termux/files/usr/tmp/opencode/`. NOTE: `--project-cache-dir` requires
+  `--no-watch-fs`. Prefer `/data/data/com.termux/files/usr/tmp/opencode` over `/tmp` (read-only).
+- Required local edits restricted to the provider dirs unless told otherwise. Never commit/push
+  unless explicitly asked. (User later authorized commit+push; token `ghp_…` for `saimon-9898/crepo`.)
+- JavGuru = `JavGuru/src/main/kotlin/com/kraptor/JavGuru.kt` (+ `JavGuruPlugin.kt`), pkg `com.kraptor`.
+- Javseen = `Javseen/src/main/kotlin/com/byayzen/Javseen.kt` (+plugin), pkg `com.byayzen`.
+- Javtiful = `Javtiful/src/main/kotlin/com/byayzen/Javtiful.kt`, pkg `com.byayzen`.
+- Reference provider: `SexTB/src/main/kotlin/com/byayzen/Sextb.kt`.
+
+## CloudStream API facts (verified by javap on cached cloudstream.jar)
+- `MainAPI`: `mainPage`, `getMainPage(page, MainPageRequest)`, `search(query,page): SearchResponseList`,
+  `load(url): LoadResponse?`, `loadLinks(data, isCasting, subtitleCallback, callback): Boolean`.
+  `newMovieLoadResponse`, `newTvSeriesLoadResponse`, `newEpisode`, `newMovieSearchResponse`,
+  `newTvSeriesSearchResponse`, `newExtractorLink`, `fixUrl`, `fixUrlNull`. `addActors`.
+- `LoadResponse`: `tags`, `recommendations`, `actors`, `plot`, `posterUrl`, `posterHeaders`, `year`,
+  `duration`, `backgroundPosterUrl`, `score`. **No** provider-settable title for the
+  "Related works" section. **No** provider filter API (`getFilterList` absent). Filters in the app
+  are generated from provider-supplied categories; sorting/filters cannot be forced app-side.
+- `ExtractorLink`: `getVideoSize(...)` exists for the **app** to compute size; no provider size field.
+  No provider rendering for download speed / ETA / "fast|slow". Those are app (Kotoro/CloudStream)
+  features, not plugin-controllable. Labels like "Related works" are app UI strings.
+
+## JavGuru source recon (jav.guru, WordPress + GeneratePress + JG theme)
+- Listing cards: `div.inside-article` with `div.imgg a`, `h2 a`, `img`, `a[rel=tag]`. 24/page.
+  Pagination `/page/N/`, `a.page-numbers`, `rel=next`. Main `h1.page-title`.
+- Article (`/<id>/<slug>/`, truncated slugs 302→canonical): title `h1` (class `titl`, NOT `tit1`),
+  poster `div.large-screenshot img`, description `div.wp-content p` (Jsoup `p:not(:has(img))` OK;
+  page itself contains innocuous `wpDiscuz` string `"Too many requests. Please slow down."` —
+  **must not** use naive rate-limit substring matching!). Facts in `div.infometa`; tags
+  `li.w1 a[rel=tag]`, `a[rel=category tag]`; `a[rel=maker]/a[rel=studio]`; Release Date.
+  Actor/profile links `a[href*=/actress/]`, `a[href*=/actor/]`. Related videos
+  `div.javbox div.woo-sc-related-posts li`. Embeds: JSON `"iframe_url":"<base64>"` +
+  `a.wp-btn-iframe__shortcode`. Link servers: searcho token (`base`,`rtype`,`cid`,`keys` →
+  reversed token → 302 → e.g. `javclan.com`, `streamhihi`, `maxstream`, `vidara`, `playmogo`,
+  `juliaeachsomeone`); packer (Dean Edwards) fallback. Register `Javclan`, `MyCloudZ`, `Streamwish`
+  etc.
+- Actress profile `/actress/<slug>/`: h1 `Name (N)`, `.cp-stat-pill` **Age: N**, `G-Cup`
+  (`a.cp-stat-pill[href*=/cup-size/]`, href `/cup-size/g`, letter = URL tail), `150 cm`,
+  `.cp-stat-pill.video-count` **N Unique Videos**; `.clean-socials`. Profile videos
+  `div.inside-article`, 24/page `/actress/<slug>/page/N/`. Pagination `a.page-numbers`.
+- **Filter & sort** (`#filter-container`, JS-applied query params; reset `/page/N/`, `paged`;
+  clear `category_name`,`cat`; combinable `genre` + `cast`):
+  - filter `data-type=filter`, `data-key=genre|cast|clear`, `data-value`. Genre values on site:
+    `jav`,`amateur`,`fc2`,`english-subbed`,`decensored`,`4k`,(+`subs`,`mosaic`… per actress);
+    `cast=single|multi`; clear removes `genre`,`cast`. Sample: `?genre=amateur&cast=single`.
+  - sort `data-type=sort`, `data-value="orderby=X&order=DESC"`. X ∈ `date`, `views-monthly`,
+    `views`, `likes`, `likes-monthly`, `dislikes`, `comment_count`, `rdate`. Verified orderby
+    reorders results. Sample sort `?orderby=views&order=DESC`.
+- `/cup-size/<x>/` (e.g. `/cup-size/g`, no trailing slash; h1 `Cup-size: G (N)`), paginated
+  `/cup-size/<x>/page/N/`. `/jav-actress-list/`: `div.actress-page > div.actress-box a`, 30/page
+  `/jav-actress-list/page/N/`, name `span.actrees-name`, poster `div.actress-pic img`, `N videos`;
+  ~606 pages. `a.page-numbers` hrefs root-relative `/jav-actress-list/page/N/`.
+
+## Session log (2026-12-12)
+- **Sub-agents UNAVAILABLE.** `go-beam-free` → `Model unavailable: opencode-go/beam-free`;
+  `go-hy4` → `The OpenCode Go subscription for this API key's workspace has ended`. Same as
+  checkpoint. Supervisor implements + verifies directly. Requested workers not used; user asked
+  for it. Versions recorded; no fabricated results.
+- **FIXED load-returns-null** (JavGuru v25; same hardening applied to Javseen v13, Javtiful v9):
+  `isRateLimited` was naive substring match; jav.guru embeds wpDiscuz i18n
+  `"Too many requests. Please slow down."` on every article → `getText` returned null → `load`
+  null. Now rate-limit fires only on real block pages. Fixed title class (`titl`, `h1.tit1`
+  falls back to `h1`, title `ifBlank`). Full browser `mainHeaders`. `load()` exception→null →
+  but cause removed. Jsoup `p:not(:has(img))` verified OK; description has safe fallback;
+  `div.wp-content` present.
+- **JavGuru v25 additions:**
+  - `tags` now includes actor/actress name(s); clickable profile recommendation (no `Actress:`
+    prefix); `actors`. Recommendation section header `Related works` + filter sheet + download
+    UI are app-side (cannot rename/extend from plugin). Requested rename `🌊এই মাগীর ভিডিও💦`
+    cannot be applied from plugin.
+  - Profile: Age, **cup size** `G-Cup`→`/cup-size/g`, height, unique videos; **filter & sort**
+    scraped from `#filter-container`; query-preserving `pageUrl`; `withQuery`; recommendations
+    `Filter: <label>`, `Sort: <label>`, `All (Clear Filter)`, `Next Page`, `Cup…`; `genre`,
+    `cast`, `orderby`, `order`, `paged`, `category_name`,`cat`; orderby values `date`,
+    `views-monthly`, `views`, `likes`, `likes-monthly`, `dislikes`, `comment_count`, `rdate`.
+    Live-verified filter + sort + combination + filtered pagination.
+  - `/cup-size/<x>` listing routed; `/jav-actress-list/` directory + `getMainPage`, 30/page,
+    `div.actress-box`, `span.actrees-name`, `div.actress-pic img`, `N videos`, `/page/N/`.
+  - `loadProfile` collects EVERY page (max 40 pages); filtered/sorted variants paginated.
+- **Javseen v13:** `tags += actorNames`. (Pornstar directory + `Actress:` search + all-video
+  profile + `?page=N` + embeds + packer fallback already present.)
+- **Javtiful v9:** `tags += actress names`. (Actress profile `?page=N`, `div.video-card`, all
+  videos, `watch-actor-card`, tags/categories, related + actress cards; `watch-config`
+  playback `ticket`, `videoId`, synthesized `/video/<id>/playback`, relative `src`, fallback,
+  verified `206`.)
+- **Download features (app-side, NOT plugin):** estimated file size on HLS/other sources
+  (app can call `ExtractorLink.getVideoSize`; nothing for provider to set); speed quality
+  fast/slow; downloads page live speed + ETA. Source/plugin can only supply correct links,
+  headers/referer, type, quality, and accurate `duration`.
+- **Filter section:** app-side sheet; no `MainAPI` filter API. We expose equivalent
+  filter/sort as navigable recommendation shortcuts per source (JavGuru full; parity where
+  source exposes it). "Any source/plugin" cannot be forced app-wide from one plugin.
+- **Repo state:** `652bfd7` (v24 / Javseen 12 / Javtiful 8) pushed to `master`; `builds` had
+  24/12/8. Now committing + pushing v25 (JavGuru) / v13 (Javseen) / v9 (Javtiful) + `agent.md`;
+  full `make` rebuild EXIT=0. Pre-existing `gradlew` mode change untouched. Scratch removed.
+
+## Known boundaries
+- Cannot rename app section header "Related works". Cannot implement app filter sheet. Cannot
+  render download size/speed/ETA in app. Plugin supplies data; app renders.
+- Sub-agents: earlier attempts failed ("workspace subscription ended"). Re-testing.
+
+## Commands
+```
+./gradlew :JavGuru:make :Javseen:make :Javtiful:make :SexTB:make --offline --no-daemon --no-watch-fs -q
+```
+Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
