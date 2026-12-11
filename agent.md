@@ -173,3 +173,18 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   both download source + downloads page. **CloudStream can't** provider-filter/sort server-side;
   exact provider ordering/size can't be guaranteed; app rename affects `details_related_works`.
 - **Sub-agents unavailable**; work implemented + verified by supervisor; CI on GitHub verified.
+
+## Round 4 (2026-12-12) provider fixes
+- **JavGuru 27**: `followRedirects` cache-busts `searcho/` URLs + `Cache-Control/Pragma: no-cache`.
+  Cause: CF cached empty 200 on exact token URL → 200 no Location → no media. Verified with
+  buster: `302 BYPASS` to mirror.
+- **Playback chain (URE-051 example)**: 5 mirrors. STREAM VO → `javlesbians.com` (Voe) →
+  `<script type="application/json">` obfuscated; Voe `decryptF7` (rot13 → replace `@$^^~@%?*~!!#&`
+  with `_` → drop `_` → base64 → charShift(-3) → reverse → base64) yields
+  `source` = `master.m3u8` (probe 206). STREAM SB → `javclan.com` → packer → m3u8 404 / master.txt
+  SSL EOF (mirror media dead). VOE extractor registered for `javlesbians.com` in `_ortak`.
+  Animez `CloudstreamContentRepository.toPage()` maps each ExtractorLink to a selectable
+  server page (`playbackLabel = name`, quality, headers) for play/download.
+- **animez**: tag `key`=http(s) opens profile directly (`DetailsScreen`); `isCloudstreamStructuredLocator`
+  JSON-only so `[CODE] Title` keeps its name; `MainShellScene` inline `FilterSheetRoute`
+  (`viewModel.filterCoordinator`); `AppRouter.showFilterSheet` = anchored 88% sheet.
