@@ -27,6 +27,8 @@ class JavseenPlugin: Plugin() {
         VOE.DOMAINS.forEach { registerExtractorAPI(VOE(it)) }
 
         registerExtractorAPI(CloudWish())
+        registerExtractorAPI(MyCloudZ())
+        registerExtractorAPI(UpnsOnline())
         registerExtractorAPI(MixDropis())
         registerExtractorAPI(Javclan())
         registerExtractorAPI(Javggvideo())

@@ -25,6 +25,8 @@ class JavGuruPlugin: BasePlugin() {
         VOE.DOMAINS.forEach { registerExtractorAPI(VOE(it)) }
 
         registerExtractorAPI(CloudWish())
+        registerExtractorAPI(Javclan())
+        registerExtractorAPI(MyCloudZ())
         registerExtractorAPI(MixDropis())
         registerExtractorAPI(Javggvideo())
         registerExtractorAPI(EmturbovidExtractor())
