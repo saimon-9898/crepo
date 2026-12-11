@@ -155,3 +155,21 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   - Both **download source** + **downloads page** features applied, independent of provider.
 - **Sub-agents retested**: `go-beam-free`, `go-hy4` still `Model unavailable` /
   `OpenCode Go subscription ended`. Supervisor implements. 
+
+## Final verification (2026-12-12)
+- **Animez** `saimon-9898/animez`, branch `feat/cloudstream-filters-downloads-rename`, commit
+  `0af031b`, pushed. CI `verify-branch`: full `assembleDebug` + unit tests + APK = **success**
+  (https://github.com/saimon-9898/animez/actions/runs/48871967801). Feature changes + agent.md
+  only; scratch workarounds (`settings.gradle`, `gradle-daemon-jvm.properties`, `local.properties`,
+  foojay removal) restored, NOT committed. PR: .../pull/new/feat/cloudstream-filters-downloads-rename.
+- **Crepo** `master` `9d87656`, pushed. CI `Build` = **success**. `builds` published:
+  **JavGuru 26 / Javseen 13 / Javtiful 9 / SexTB 26**. Pre-existing `gradlew` mode change
+  untouched. No pushes to app repo `master`, only `feat/**`.
+- **App-side rename** `🌊এই মাগীর ভিডিও💦` (Related works); **actress** tag→profile incl.
+  `Actress:`, name-match, `G-Cup`→cup-size (+provider cup recs); **filters/sorting** safe subset
+  for CloudStream (source sections + applied selection + client-side sort + match provider
+  `Filter:`/`Sort:` recs; JavGuru emits); **downloads**: source size est. (MP4/HLS/other) +
+  Fast/Slow/Normal + duration; live speed + ETA + quality on downloads; speed measured;
+  both download source + downloads page. **CloudStream can't** provider-filter/sort server-side;
+  exact provider ordering/size can't be guaranteed; app rename affects `details_related_works`.
+- **Sub-agents unavailable**; work implemented + verified by supervisor; CI on GitHub verified.
