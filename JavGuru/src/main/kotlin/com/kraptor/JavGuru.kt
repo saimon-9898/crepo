@@ -324,7 +324,7 @@ class JavGuru : MainAPI() {
             val profileName = link.text().trim().ifEmpty { return@forEach }
             actressCache[profileName.lowercase()] = profileUrl
             recommendations.add(
-                newTvSeriesSearchResponse(profileName, profileUrl, TvType.NSFW) {}
+                newTvSeriesSearchResponse("Actress: $profileName", profileUrl, TvType.NSFW) {}
             )
         }
 

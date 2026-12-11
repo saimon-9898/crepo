@@ -116,3 +116,42 @@ agents; supervise, verify, integrate. Fall back to direct implementation if a wo
 ./gradlew :JavGuru:make :Javseen:make :Javtiful:make :SexTB:make --offline --no-daemon --no-watch-fs -q
 ```
 Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
+
+## Animez app (formerly kotoro-dev / Kototoro), repo `github.com/saimon-9898/animez`
+- Separate Android app; source cloned at scratch `animez`. Namespace `org.skepsun.kototoro`.
+  Built-in instructions `AGENTS.md` + `CLAUDE.md`. Groovy `app/build.gradle`. Build with
+  `sh gradlew` (Termux `/usr/bin/env` shim); `sdk.dir=~/android-sdk`. `:app:compileDebugKotlin`.
+- **App name correction:** my earlier "no app source / cannot rename / filters unsupported" was
+  wrong. In animez we CAN implement app-side changes. Filter sheet `FilterSheetRoute`, coordinator
+  `FilterCoordinator`, `ContentListFilter`, `ContentListFilterOptions`, `ContentListFilterCapabilities`.
+  `SortOrder`. `CloudstreamContentRepository` renders CloudStream providers.
+- **Rename** applied: `R.string.details_related_works` → `🌊এই মাগীর ভিডিও💦`. `related_works`
+  (Related Works) separate key. Weblate; changed default `values` only.
+- **Actress matching** applied in `CloudstreamContentRepository.actressProfileUrl`:
+  `ACTRESS_TAG_PREFIX = "Actress:"`; tag `X` matches rec `Actress: X`; extended fallback matching
+  rec named `X` (e.g. `G-Cup`). `tags` + rec both supplied. **Crepo JavGuru v26** restores
+  `Actress: <name>`. Other providers (Javseen `Actress:`, Javtiful `Actress:`, SexTB `Actress:`)
+  already conform; plain `tags` added in Javseen v13 / Javtiful v9.
+- **Filters** applied in `CloudstreamContentRepository`: `getFilterOptions` already exposes source
+  `mainPage` section tags (`cloudstream-section:N`, `ContentTagGroup`, `isExclusive`); `loadMainPage`
+  already honors `filter.tags` `selectedSectionIndex`. Added `isMultipleTagsSupported`. `sortOrders`
+  expanded `RELEVANCE + ALPHABETICAL(+_DESC) + RATING(+_ASC)`; `applySort`. **CloudStream has no
+  provider filter/sort API** (checked cloudstream3 jar + animez `cloudstream3-library-jvm`); app can
+  only offer source sections + client-side sort + match provider-emitted `Filter:`/`Sort:` recs;
+  per-source filters are provider-specific. Crepo JavGuru emits `Filter:`/`Sort:`/`Cup`/cup-size
+  recommendations for profile pages.
+- **Downloads** applied:
+  - `DownloadDialogViewModel.describe`: size for **MP4 + HLS** + other `probeSize`; HLS size
+    `probeHlsSize` (BANDWIDTH×duration or sampled segment; `Est.`), speed `probeSpeedQuality`
+    (Fast ≥1.5 MB/s, Normal ≥400 KB/s else Slow; measured 256 KB Range probe; HLS first segment);
+    rendered in `label`. `MAX_DESCRIBED_FILES=12`.
+  - `DownloadState` + `speedBytesPerSecond`, `DATA_SPEED`, `getSpeed`. `DownloadWorker`
+    `transferSamples`, `transferSpeedBytesPerSecond`, `onTransferBytes`, `SPEED_WINDOW_MS=3000`;
+    byte instrumentation in `downloadDirectVideo`, `downloadHls`. `publishState` attaches speed
+    when `isParticularProgress`. `DownloadsViewModel`, `DownloadItemModel` `formatSpeed`,
+    `speedQuality`, `formatEta`, `hasSpeed`, `getEtaRemainingSeconds`. `DownloadsScreen` renders
+    **Speed · Fast/Slow/Normal · ETA**; ETA already `RealtimeEtaEstimator` (absolute
+    `System.currentTimeMillis()+etl`, `DateUtils.getRelativeTimeSpanString`, `isStuck`, `NO_TIME`).
+  - Both **download source** + **downloads page** features applied, independent of provider.
+- **Sub-agents retested**: `go-beam-free`, `go-hy4` still `Model unavailable` /
+  `OpenCode Go subscription ended`. Supervisor implements. 
