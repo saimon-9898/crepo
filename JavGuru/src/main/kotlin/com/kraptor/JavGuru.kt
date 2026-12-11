@@ -758,8 +758,17 @@ class JavGuru : MainAPI() {
         }
 
         while (redirectCount < 10) {
+            // The gateway 302s to the real mirror, but Cloudflare caches an empty 200 for
+            // the exact token URL. Bypass the cache with a no-cache header + cache buster.
+            val requestUrl = if (currentUrl.contains("searcho/")) {
+                currentUrl + (if (currentUrl.contains('?')) "&" else "?") + "_=" + System.currentTimeMillis()
+            } else currentUrl
             val res = try {
-                app.get(currentUrl, headers = reqHeaders(sourceName), allowRedirects = false)
+                app.get(
+                    requestUrl,
+                    headers = reqHeaders(sourceName) + mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache"),
+                    allowRedirects = false
+                )
             } catch (e: Exception) {
                 Log.d(name, "[$sourceName] redirect fetch failed: ${e.message}")
                 break
