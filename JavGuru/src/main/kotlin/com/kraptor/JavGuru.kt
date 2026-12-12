@@ -597,31 +597,30 @@ class JavGuru : MainAPI() {
         if (iframeMatches.isEmpty()) return false
 
         val seen = mutableSetOf<String>()
-        val outcomes = LinkedHashMap<String, Boolean>()
+        val outcomes = LinkedHashMap<String, String>()
         var found = false
 
         iframeMatches.forEachIndexed { index, match ->
             val label = buttonNames.getOrNull(index)?.ifEmpty { "Server ${index + 1}" } ?: "Server ${index + 1}"
-            var serverFound = false
+            var stage = "unknown"
             try {
                 val encodedUrl = match.groupValues[1]
                 val embedUrl = String(Base64.decode(encodedUrl, Base64.DEFAULT), Charsets.UTF_8).trim()
                 Log.d(name, "[$label] Iframe URL: $embedUrl")
-                serverFound = resolveServer(label, embedUrl, data, subtitleCallback, seen, callback)
+                stage = resolveServer(label, embedUrl, data, subtitleCallback, seen, callback)
             } catch (e: Exception) {
+                stage = "ex:${e.javaClass.simpleName}"
                 Log.d(name, "[$label] failed: ${e.message}")
             }
-            outcomes[label] = serverFound
-            if (serverFound) found = true
+            outcomes[label] = stage
+            if (stage == "ok") found = true
         }
 
         runCatching {
             subtitleCallback(
                 SubtitleFile(
                     url = "$mainUrl/",
-                    lang = "Diag: " + outcomes.entries.joinToString(" ") {
-                        "${it.key}=${if (it.value) "ok" else "none"}"
-                    }
+                    lang = "Diag: " + outcomes.entries.joinToString(" ") { "${it.key}=${it.value}" }
                 )
             )
         }
@@ -635,8 +634,8 @@ class JavGuru : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         seen: MutableSet<String>,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val embedHtml = getText(embedUrl, pageReferer) ?: return false
+    ): String {
+        val embedHtml = getText(embedUrl, pageReferer) ?: return "embedNull"
         val embedDoc = Jsoup.parse(embedHtml, embedUrl)
 
         // The "searcho" player hides the real host behind a token div: base/rtype/cid/keys.
@@ -648,18 +647,35 @@ class JavGuru : MainAPI() {
         var target = embedUrl
         var targetHtml = embedHtml
 
+        var redirectStage = "noCfg"
         if (cfgBase != null && cfgRtype != null && cfgCid != null && cfgKeysRaw != null) {
             val keys = Regex("""['"]([^'"]+)['"]""").findAll(cfgKeysRaw).map { it.groupValues[1] }.toList()
             val targetDiv = embedDoc.getElementById(cfgCid)
             val tokenParts = keys.mapNotNull { key -> targetDiv?.attr(key)?.takeIf { it.isNotEmpty() } }
-            if (tokenParts.isNotEmpty()) {
+            if (tokenParts.isEmpty()) {
+                redirectStage = "noToken(${keys.size},div=${targetDiv != null})"
+            } else {
                 val finalUrl = "${cfgBase.trimEnd('/')}/?$cfgRtype" + "r=" + tokenParts.joinToString("").reversed()
-                val resolved = followRedirects(finalUrl, label)
+                val resolved = followRedirects(finalUrl, label, embedUrl)
                 if (resolved != finalUrl) {
+                    redirectStage = "to:${runCatching { URI(resolved).host }.getOrNull() ?: "?"}"
                     target = resolved
                     targetHtml = getText(resolved, embedUrl).orEmpty()
+                    if (targetHtml.isEmpty()) redirectStage += ":targetEmpty"
                 } else {
+                    redirectStage = "redirSame"
                     target = finalUrl
+                    // Client may have followed the 302 internally; fetch again following
+                    // redirects and adopt res.url / mirror HTML if we landed on a mirror.
+                    val followed = runCatching {
+                        app.get(finalUrl, headers = reqHeaders(embedUrl))
+                    }.getOrNull()
+                    val followedUrl = followed?.url?.takeIf { it.startsWith("http") }
+                    if (followed != null && followedUrl != null && followedUrl != finalUrl) {
+                        redirectStage = "followed:${runCatching { URI(followedUrl).host }.getOrNull() ?: "?"}"
+                        target = followedUrl
+                        targetHtml = followed.text
+                    }
                 }
             }
         }
@@ -671,26 +687,25 @@ class JavGuru : MainAPI() {
             media.forEach { url ->
                 if (emitMedia(label, url, embedUrl, seen, callback)) emitted = true
             }
-            if (emitted) return true
+            if (emitted) return "ok"
+            Log.d(name, "[$label] direct media ${media.size} probe=$lastProbeCode none, trying extractors")
         }
 
         // Known extractors, on the resolved player and on the original iframe.
-        if (tryExtractors(label, target, pageReferer, subtitleCallback, seen, callback)) return true
+        if (tryExtractors(label, target, pageReferer, subtitleCallback, seen, callback)) return "ok"
         if (target != embedUrl && tryExtractors(label, embedUrl, pageReferer, subtitleCallback, seen, callback)) {
-            return true
+            return "ok"
         }
 
         // Packer-protected players (javclan/filemoon/vidhide style).
         val decoded = unpack(targetHtml) ?: unpack(embedHtml)
-        if (decoded != null) {
-            val packed = extractMedia(decoded)
-            var emitted = false
-            packed.forEach { url ->
-                if (emitMedia(label, url, embedUrl, seen, callback)) emitted = true
-            }
-            if (emitted) return true
+            ?: return "$redirectStage|extNone|packNull"
+        val packed = extractMedia(decoded)
+        var emitted = false
+        packed.forEach { url ->
+            if (emitMedia(label, url, embedUrl, seen, callback)) emitted = true
         }
-        return false
+        return if (emitted) "ok" else "$redirectStage|extNone|packMiss${packed.size}:$lastProbeCode"
     }
 
     private suspend fun tryExtractors(
@@ -746,7 +761,7 @@ class JavGuru : MainAPI() {
         }
     }
 
-    private suspend fun followRedirects(url: String, sourceName: String): String {
+    private suspend fun followRedirects(url: String, sourceName: String, refererUrl: String? = null): String {
         var currentUrl = url
         var redirectCount = 0
 
@@ -766,7 +781,7 @@ class JavGuru : MainAPI() {
             val res = try {
                 app.get(
                     requestUrl,
-                    headers = reqHeaders(sourceName) + mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache"),
+                    headers = reqHeaders(refererUrl ?: "$mainUrl/") + mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache"),
                     allowRedirects = false
                 )
             } catch (e: Exception) {
@@ -782,6 +797,13 @@ class JavGuru : MainAPI() {
                 Log.d(name, "[$sourceName] HTTP Redirect: $currentUrl")
                 redirectCount++
                 continue
+            }
+
+            // If the client followed the redirect internally, res.url is the mirror.
+            val followedUrl = res.url?.takeIf { it.startsWith("http") }
+            if (followedUrl != null && followedUrl != requestUrl && followedUrl != currentUrl) {
+                Log.d(name, "[$sourceName] followed internally to: $followedUrl")
+                return followedUrl
             }
 
             if (res.code == 200) {
@@ -841,6 +863,8 @@ class JavGuru : MainAPI() {
         return emitRaw(label, label, url, type, referer, Qualities.Unknown.value, seen, callback, extraHeaders)
     }
 
+    private var lastProbeCode: Int = -999
+
     private data class ProbeResult(val code: Int, val finalUrl: String?)
 
     private suspend fun probeMedia(url: String, referer: String?, extraHeaders: Map<String, String>?): ProbeResult {
@@ -849,8 +873,10 @@ class JavGuru : MainAPI() {
             if (extraHeaders != null) headers.putAll(extraHeaders)
             headers["Range"] = "bytes=0-1"
             val res = app.get(url, headers = headers, timeout = 15_000L)
+            lastProbeCode = res.code
             ProbeResult(res.code, res.url.takeIf { it.startsWith("http") })
         } catch (e: Exception) {
+            lastProbeCode = -1
             Log.d(name, "probe failed url=${url.take(120)} error=${e.message}")
             ProbeResult(-1, null)
         }

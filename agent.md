@@ -188,3 +188,15 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
 - **animez**: tag `key`=http(s) opens profile directly (`DetailsScreen`); `isCloudstreamStructuredLocator`
   JSON-only so `[CODE] Title` keeps its name; `MainShellScene` inline `FilterSheetRoute`
   (`viewModel.filterCoordinator`); `AppRouter.showFilterSheet` = anchored 88% sheet.
+
+## Round 6: on-device diag proves zero links (all mirrors none)
+- PlaybackDiagFile (/sdcard/Download/kototoro/kototoro-diag*.txt) shows JavGuru + Javseen
+  loadLinks returning false with Diag all-none on device, while external resolution of the
+  same articles yields playable m3u8 (SB javclan packer 200, VO Voe 206, LU streamhihi 200,
+  JK maxstream 200). Divergence is in-app (redirect handling / request layer), not source.
+- JavGuru 28: followRedirects now sends the real embed Referer (was the server label),
+  adopts res.url when the client followed a 302 internally, and resolveServer falls back to a
+  followed fetch when the gateway redirect is not seen. Diag subtitle now encodes the failing
+  stage per mirror (embedNull/noCfg/noToken/redirSame/targetEmpty/extNone/packNull/packMissN:code).
+- Javseen 14: diag encodes last probe code per host (none:p<code>).
+- Next: user refreshes repo, opens MIDA-893 once; diag file names the stage; fix that stage.

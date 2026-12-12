@@ -466,7 +466,7 @@ class Javseen : MainAPI() {
         }
 
         val seen = mutableSetOf<String>()
-        val outcomes = LinkedHashMap<String, Boolean>()
+        val outcomes = LinkedHashMap<String, String>()
         var found = false
 
         embeds.distinct().sortedBy { hostRank(it) }.forEachIndexed { index, embed ->
@@ -489,7 +489,7 @@ class Javseen : MainAPI() {
             } catch (e: Exception) {
                 Log.d(name, "server $label failed: ${e.message}")
             }
-            outcomes[label] = serverFound
+            outcomes[label] = if (serverFound) "ok" else "none:p$lastProbeCode"
             if (serverFound) found = true
         }
 
@@ -497,9 +497,7 @@ class Javseen : MainAPI() {
             subtitleCallback(
                 SubtitleFile(
                     url = "$mainUrl/",
-                    lang = "Diag: " + outcomes.entries.joinToString(" ") {
-                        "${it.key}=${if (it.value) "ok" else "none"}"
-                    }
+                    lang = "Diag: " + outcomes.entries.joinToString(" ") { "${it.key}=${it.value}" }
                 )
             )
         }
@@ -605,6 +603,8 @@ class Javseen : MainAPI() {
         return emitRaw(label, label, url, type, referer, Qualities.Unknown.value, seen, callback, extraHeaders)
     }
 
+    private var lastProbeCode: Int = -999
+
     private data class ProbeResult(val code: Int, val finalUrl: String?)
 
     private suspend fun probeMedia(url: String, referer: String?, extraHeaders: Map<String, String>?): ProbeResult {
@@ -613,8 +613,10 @@ class Javseen : MainAPI() {
             if (extraHeaders != null) headers.putAll(extraHeaders)
             headers["Range"] = "bytes=0-1"
             val res = app.get(url, headers = headers, timeout = 15_000L)
+            lastProbeCode = res.code
             ProbeResult(res.code, res.url.takeIf { it.startsWith("http") })
         } catch (e: Exception) {
+            lastProbeCode = -1
             Log.d(name, "probe failed url=${url.take(120)} error=${e.message}")
             ProbeResult(-1, null)
         }
