@@ -228,3 +228,9 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   token. Working: `git -c credential.helper= -c credential.helper=<tmp helper>` where the helper
   echoes `username=saimon-9898` / `password=$TOKEN` from env, push
   `https://github.com/saimon-9898/crepo.git/`.
+- **WowXXX v3 hybrid fix (user feedback):** Movie-only listings rendered in Kotoro as
+  "Videos (1) 0/1" + dead Play (screenshot: Giselle Palmer), videos buried in Related grid.
+  User chose hybrid over earlier no-episode-list instruction: `loadListing` now returns
+  TvSeries with episodes = every video (walks all pages, cap `MAX_LISTING_PAGES=40`,
+  segment-aware base strip so `/categories/50/` keeps its slug) AND duplicates the same
+  videos in recommendations (+chips/sorts/Next Page). Directories stay Movie. Build EXIT=0.

@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import kotlinx.coroutines.delay
 
 class WowXXX : MainAPI() {
     override var mainUrl = "https://www.wowxxx.to"
@@ -414,7 +415,11 @@ class WowXXX : MainAPI() {
         }
     }
 
-    /** Model / site(channel) / network / category listing page. Movie response only — never episodes. */
+    /**
+     * Model / site(channel) / network / category listing page.
+     * Hybrid presentation: TvSeries episodes = every video of the listing (all pages walked,
+     * capped), AND the same videos duplicated in the recommendations grid (+ chips/sorts).
+     */
     private suspend fun loadListing(url: String): LoadResponse? {
         val route = parseRoute(url)
         val doc = getDoc(url) ?: return null
@@ -448,8 +453,38 @@ class WowXXX : MainAPI() {
             }
         }.trim()
 
+        // Walk every page of this listing (SexTB actress-profile style) so "every video"
+        // shows, not just page 1. Base = current URL minus a trailing page segment
+        // (segment-count aware: numeric category slugs like /categories/50/ are not pages).
+        val allVideos = LinkedHashMap<String, SearchResponse>()
+        videos.forEach { allVideos.putIfAbsent(it.url, it) }
+        if (hasNextPage(doc)) {
+            val cleanUrl = url.ensureTrailingSlash()
+            val segs = segmentsOf(cleanUrl)
+            val hasPageSeg = segs.size > 2 && segs.last().all { it.isDigit() }
+            val base = if (hasPageSeg) cleanUrl.substringBeforeLast("/${segs.last()}/") + "/" else cleanUrl
+            for (p in 1..MAX_LISTING_PAGES) {
+                val pageUrl = if (p == 1) base else "$base$p/"
+                val pageDoc = if (pageUrl == url) doc else getDoc(pageUrl) ?: break
+                var added = 0
+                pageDoc.videoCards().forEach { card ->
+                    if (allVideos.putIfAbsent(card.url, card) == null) added++
+                }
+                if (added == 0) break
+                if (!hasNextPage(pageDoc)) break
+                delay(200)
+            }
+        }
+        val episodes = allVideos.values.mapIndexed { index, item ->
+            newEpisode(item.url) {
+                this.name = item.name
+                this.posterUrl = item.posterUrl
+                this.episode = index + 1
+            }
+        }
+
         val recommendations = mutableListOf<SearchResponse>()
-        recommendations.addAll(videos)
+        recommendations.addAll(allVideos.values)
 
         // Chips: exact scraped hrefs, synced with the web page.
         val chipCards = doc.select(".tags-related a.tags__item").mapNotNull { a ->
@@ -506,7 +541,7 @@ class WowXXX : MainAPI() {
         cacheLast(title, url)
         route.slug?.let { cacheLast(it, url) }
 
-        return newMovieLoadResponse(title, url, TvType.NSFW, url) {
+        return newTvSeriesLoadResponse(title, url, TvType.NSFW, episodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = poster
             this.plot = plot.ifBlank { null }
@@ -778,6 +813,9 @@ class WowXXX : MainAPI() {
     }
 
     companion object {
+        /** Upper bound on listing pages walked for episodes, so huge networks cannot loop. */
+        private const val MAX_LISTING_PAGES = 40
+
         private val SORT_SLUGS = setOf("latest-updates", "top-rated", "most-popular", "most-relevant")
         private val MODEL_DIR_SORTS = setOf("top-rated", "title", "total-videos")
         private val SITE_DIR_SORTS = setOf("title-az", "title-za", "top-rated", "total-videos")
