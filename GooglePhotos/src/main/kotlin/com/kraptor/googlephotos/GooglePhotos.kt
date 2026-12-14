@@ -304,11 +304,11 @@ class GooglePhotos : MainAPI() {
     private suspend fun loginLoadResponse(url: String): LoadResponse =
         newMovieLoadResponse("Sign in to Google Photos", url, TvType.Others, url) {
             posterUrl = LOGIN_ICON
-            plot = "The Google Photos sign-in dialog opens automatically when you tap this tile. " +
-                "If it does not appear, open CloudStream Settings → Extensions → Google Photos → gear icon → " +
-                "“Sign in with Google”, or use “Paste cookies”. After signing in, return here and the albums " +
-                "and videos will load."
-            tags = listOf("Google Photos", "Login required")
+            plot = "Google blocks Google sign-in inside apps (“This browser or app may not be secure”), so the " +
+                "working method is cookie import: sign in to photos.google.com in a real browser (on a phone: " +
+                "Kiwi Browser + Cookie-Editor), export the cookies, then tap this tile and choose “Paste cookies”. " +
+                "After the cookies validate, this page shows your albums and videos."
+            tags = listOf("Google Photos", "Login required", "Cookie import")
         }
 
     // ------------------------------------------------------------------ main page

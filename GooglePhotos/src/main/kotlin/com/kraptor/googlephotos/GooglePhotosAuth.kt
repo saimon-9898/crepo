@@ -7,12 +7,14 @@ import android.app.Application
 import android.app.Dialog
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -542,14 +544,16 @@ object GPAuth {
             )
         }
 
-        val signInBtn = makeButton(activity, "Sign in with Google", COLOR_ACCENT, Color.WHITE)
+        val signInBtn = makeButton(activity, "Sign in to Google Photos", COLOR_ACCENT, Color.WHITE)
         val pasteBtn = makeButton(activity, "Paste cookies", COLOR_SURFACE, Color.WHITE)
+        val helpBtn = makeButton(activity, "How to get cookies", COLOR_SURFACE, Color.WHITE)
         val validateBtn = makeButton(activity, "Validate session", COLOR_SURFACE, Color.WHITE)
         val logoutBtn = makeButton(activity, "Log out", COLOR_DANGER_BG, COLOR_DANGER_FG)
         val closeBtn = makeButton(activity, "Close", COLOR_SURFACE, Color.WHITE)
 
         addButton(signInBtn)
         addButton(pasteBtn)
+        addButton(helpBtn)
         addButton(validateBtn)
         addButton(logoutBtn)
 
@@ -580,11 +584,13 @@ object GPAuth {
 
         signInBtn.setOnClickListener {
             saveAccountIndexFromField()
-            openWebviewLogin(activity) {
+            showSignInChooser(activity) {
                 refreshStatus()
                 onSaved()
             }
         }
+
+        helpBtn.setOnClickListener { showCookieHelp(activity) }
 
         pasteBtn.setOnClickListener {
             saveAccountIndexFromField()
@@ -649,6 +655,111 @@ object GPAuth {
         }
     }
 
+    // ------------------------------------------------------------------ sign-in help
+
+    /** Public library URL for the account currently configured. */
+    private fun photosUrl(activity: Activity): String {
+        val index = accountIndex(activity)
+        return if (index > 0) {
+            "https://photos.google.com/u/$index/albums"
+        } else {
+            "https://photos.google.com/albums"
+        }
+    }
+
+    private fun openUrl(activity: Activity, url: String, preferredPackage: String? = null) {
+        val uri = Uri.parse(url)
+        if (preferredPackage != null) {
+            val preferred = Intent(Intent.ACTION_VIEW, uri).setPackage(preferredPackage)
+            if (runCatching { activity.startActivity(preferred) }.isSuccess) return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { activity.startActivity(intent) }
+            .onFailure { toast(activity, "No browser found to open the link.", long = true) }
+    }
+
+    private fun openKiwiInstall(activity: Activity) {
+        val market = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("market://details?id=com.kiwibrowser.browser"),
+        )
+        if (runCatching { activity.startActivity(market) }.isSuccess) return
+        openUrl(activity, "https://play.google.com/store/apps/details?id=com.kiwibrowser.browser")
+    }
+
+    /**
+     * Google refuses OAuth/sign-in inside embedded WebViews ("This browser or app
+     * may not be secure") and the block is server-side, so no UA tweak can pass it.
+     * The supported workaround is importing cookies exported from a real browser.
+     */
+    private fun showCookieHelp(activity: Activity) {
+        val message = """
+            Google blocks Google sign-in inside apps, so the embedded page always ends with “This browser or app may not be secure”.
+
+            The working method:
+            1. Install Kiwi Browser (it supports desktop Chrome extensions).
+            2. In Kiwi, add the “Cookie-Editor” extension from the Chrome Web Store.
+            3. Open photos.google.com in Kiwi and sign in.
+            4. In Cookie-Editor tap Export → copy the JSON (or the Cookie header string).
+            5. Come back here → Sign in → Paste cookies → paste → Save.
+
+            Cookie-Editor: chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm
+
+            On a PC you can do the same with Chrome/Firefox + any cookie-export extension.
+        """.trimIndent()
+
+        try {
+            AlertDialog.Builder(activity)
+                .setTitle("How to get Google cookies")
+                .setMessage(message)
+                .setPositiveButton("Install Kiwi Browser") { _, _ -> openKiwiInstall(activity) }
+                .setNeutralButton("Open Photos") { _, _ ->
+                    openUrl(activity, photosUrl(activity), "com.kiwibrowser.browser")
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        } catch (e: Exception) {
+            Log.d(TAG, "showCookieHelp failed: ${e.message}")
+            toast(activity, "Open a browser, sign in to photos.google.com, export cookies, then use Paste cookies.", long = true)
+        }
+    }
+
+    /**
+     * Sign-in entry point. Tries to be honest about Google's embedded-WebView block:
+     * cookie import is the first option, the WebView stays available as a fallback.
+     */
+    private fun showSignInChooser(activity: Activity, onSaved: () -> Unit) {
+        val options = arrayOf(
+            "Paste cookies (recommended)",
+            "How to get cookies",
+            "Open photos.google.com in a browser",
+            "Try embedded WebView (usually blocked)",
+        )
+        try {
+            AlertDialog.Builder(activity)
+                .setTitle("Sign in to Google Photos")
+                .setMessage(
+                    "Google does not allow Google sign-in inside apps: the embedded page ends with " +
+                        "“This browser or app may not be secure”.\n\n" +
+                        "Sign in with a browser that can export cookies, then paste them here. " +
+                        "On a phone, Kiwi Browser + Cookie-Editor works.",
+                )
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> showPasteDialog(activity) { onSaved() }
+                        1 -> showCookieHelp(activity)
+                        2 -> openUrl(activity, photosUrl(activity), "com.kiwibrowser.browser")
+                        3 -> openWebviewLogin(activity) { onSaved() }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } catch (e: Exception) {
+            Log.d(TAG, "showSignInChooser failed: ${e.message}")
+            showPasteDialog(activity) { onSaved() }
+        }
+    }
+
     // ------------------------------------------------------------------ paste cookies dialog
 
     private fun showPasteDialog(activity: Activity, onSaved: () -> Unit) {
@@ -658,7 +769,8 @@ object GPAuth {
         }
         container.addView(makeLabel(
             activity,
-            "Paste a raw Cookie header, a Netscape cookies.txt export, or a cookie-editor JSON array. " +
+            "Google blocks sign-in inside apps. Sign in with a real browser where photos.google.com is open, " +
+                "export cookies (Kiwi Browser + Cookie-Editor → Export), then paste the JSON or Cookie header here. " +
                 "Entries are filtered to google.com automatically.",
             Color.parseColor("#B8BDC4"),
             12f,
@@ -694,10 +806,14 @@ object GPAuth {
             .setTitle("Paste Google cookies")
             .setView(container)
             .setPositiveButton("Save", null)
+            .setNeutralButton("Help", null)
             .setNegativeButton("Cancel", null)
             .create()
 
         dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                showCookieHelp(activity)
+            }
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
                 val raw = edit.text?.toString().orEmpty()
                 val normalized = normalizeCookieInput(raw)
@@ -848,6 +964,8 @@ object GPAuth {
         var detectedAccountIndex: Int? = null
         var loginAttempt = 0
         var flowActive = true
+        var blockHandler: (() -> Unit)? = null
+        var blockHandled = false
 
         fun notePageUrl(url: String?) {
             if (url.isNullOrBlank()) return
@@ -892,6 +1010,23 @@ object GPAuth {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 notePageUrl(url)
+                val page = url.orEmpty()
+                if (page.contains("/signin/rejected") ||
+                    page.contains("/CheckCookie") ||
+                    page.contains("disallowed_useragent")
+                ) {
+                    blockHandler?.invoke()
+                    return
+                }
+                if (page.contains("accounts.google.com")) {
+                    // Google renders the block page in-place in some flows; check the text.
+                    view?.evaluateJavascript(
+                        "(function(){try{var t=(document.body&&document.body.innerText)||'';" +
+                            "return t.indexOf('may not be secure')>=0;}catch(e){return false;}})()",
+                    ) { result ->
+                        if (result == "true") blockHandler?.invoke()
+                    }
+                }
             }
 
             override fun shouldOverrideUrlLoading(
@@ -1023,6 +1158,22 @@ object GPAuth {
 
         fun finishAndDismiss() {
             runCatching { dialog.dismiss() }
+        }
+
+        blockHandler = {
+            if (!blockHandled) {
+                blockHandled = true
+                Log.d(TAG, "sign-in: Google rejected the embedded WebView")
+                toast(
+                    activity,
+                    "Google blocks sign-in inside apps. Opening “Paste cookies”…",
+                    long = true,
+                )
+                finishAndDismiss()
+                Handler(Looper.getMainLooper()).postDelayed({
+                    showPasteDialog(activity) { onDone() }
+                }, 400L)
+            }
         }
 
         fun processCookie(rawCookie: String, dismiss: Boolean) {
