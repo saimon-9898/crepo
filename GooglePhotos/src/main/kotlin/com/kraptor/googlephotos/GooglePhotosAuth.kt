@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
+import android.app.Dialog
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
@@ -19,8 +20,11 @@ import android.os.Message
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -803,7 +807,12 @@ object GPAuth {
     @SuppressLint("SetJavaScriptEnabled")
     private fun openWebviewLogin(activity: Activity, onDone: () -> Unit) {
         val webView = try {
-            WebView(activity)
+            // Android's InputMethodManager only routes the soft keyboard to views
+            // that report themselves as text editors. A plain WebView says "no"
+            // (the old AlertDialog+WebView keyboard bug), so report true here.
+            object : WebView(activity) {
+                override fun onCheckIsTextEditor(): Boolean = true
+            }
         } catch (e: Exception) {
             Log.d(TAG, "WebView unavailable: ${e.message}")
             toast(activity, "WebView is unavailable on this device. Use “Paste cookies” instead.", long = true)
@@ -823,6 +832,14 @@ object GPAuth {
             setBackgroundColor(Color.BLACK)
             isFocusable = true
             isFocusableInTouchMode = true
+            // Re-focus the WebView on every touch so tapping an already-focused
+            // field still asks the IME to open.
+            setOnTouchListener { v, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    v.requestFocus()
+                }
+                false
+            }
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -993,10 +1010,13 @@ object GPAuth {
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
         )
 
-        val dialog = AlertDialog.Builder(activity)
-            .setView(container)
-            .setCancelable(false)
-            .create()
+        // A plain Dialog (not AlertDialog) is used on purpose: AlertDialog installs
+        // window flags that stop the soft keyboard from opening over a WebView.
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(container)
+            setCancelable(false)
+        }
 
         var pollJob: Job? = null
         var handled = false
@@ -1066,11 +1086,31 @@ object GPAuth {
             setBackgroundDrawable(ColorDrawable(Color.BLACK))
             setDimAmount(1.0f)
             setLayout(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
+            // Make sure no window flag tells the IME this window refuses input,
+            // and let the keyboard resize the dialog instead of covering it.
+            clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+            )
+            setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED,
+            )
         }
 
         dialog.setOnShowListener {
-            dialog.window?.setLayout(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
-            webView.requestFocus()
+            dialog.window?.apply {
+                setLayout(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
+                clearFlags(
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+                )
+                setSoftInputMode(
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED,
+                )
+            }
+            webView.requestFocus(View.FOCUS_DOWN)
         }
 
         dialog.setOnDismissListener {
