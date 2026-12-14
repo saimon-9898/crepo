@@ -221,4 +221,10 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   /categories/ .list-categories; mainPage adds Pornstars/Sites/Categories + "#networks"
   (scrapes homepage a.sites__item). search(query,page) replaces single-arg; loadLinks hardened
   (label quality, dedupe, get_file fallback, suspend emit). Build `:WowXXX:make` EXIT=0, cs3 46K.
-  Not committed/pushed (not requested).
+  Pushed master `3944759`; CI verified `builds/plugins.json` WowXXX **v2** (46961 B). (GooglePhotos
+  `9085557` landed on top after, unrelated.) Push auth workaround: stored `gh` token invalid and
+  the repo PAT lacks `read:org` (gh login refuses); URL-token push fails because github.com
+  redirects and strips userinfo, and the global `!gh auth git-credential` helper returns the stale
+  token. Working: `git -c credential.helper= -c credential.helper=<tmp helper>` where the helper
+  echoes `username=saimon-9898` / `password=$TOKEN` from env, push
+  `https://github.com/saimon-9898/crepo.git/`.
