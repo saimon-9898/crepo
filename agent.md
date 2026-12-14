@@ -200,3 +200,25 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   stage per mirror (embedNull/noCfg/noToken/redirSame/targetEmpty/extNone/packNull/packMissN:code).
 - Javseen 14: diag encodes last probe code per host (none:p<code>).
 - Next: user refreshes repo, opens MIDA-893 once; diag file names the stage; fix that stage.
+
+## Round 7 (2026-12-14) WowXXX v2 — synced with wowxxx.to
+- Sub-agents UNAVAILABLE again (all go-*/implementer/verifier: "OpenCode Go subscription ended",
+  incl. REA browser tools absent from session). Supervisor recon + implementation + verify direct.
+- Live recon (curl, mobile UA): video `.block-details .info` = Channel a.btn_sponsor->/sites/,
+  Network a.btn_sponsor_group->/networks/, Categories a.btn_tag->/categories/, Pornstars
+  a.btn_model->/models/. Model `/models/<slug>/[/<cat>/][/<sort>/][/<page>/]` base=Most Viewed;
+  Category base=Most Viewed (+most-relevant); Site base=Latest, chips=sibling sites (NO
+  /sites/<slug>/<cat>/ — 404); Network chips=member sites, NO /networks/ index (404).
+  Network slugs often slug+"-com"/flattened ("Nubile Films"->nubilefilms-com) — probe candidates
+  [slug, slug-com, flat-com, flat] + companion-entity cache from scraped hrefs. Numeric
+  category slugs are real ("50+") — do not route /categories/<n>/ to directory.
+- WowXXX v2 (was v1, tags always empty: read nonexistent /tags/): video tags = plain cats/models
+  + "Category:/Channel:/Network:/Model: X"; recs = entity cards first, then related; addActors.
+  Model/site/network/category pages = **MovieLoadResponse only (NO TvSeries/episodes — user:
+  no Episode List in Kotoro)**; recs = videos + exact-href .tags-related chips + .sort cards +
+  Next Page (.pagination li.next a). Tags "<Name> · Category|Sort|Page: X" -> search() rebuilds
+  URL preserving other dimension. Dirs /models/ .list-models, /sites/ headline blocks,
+  /categories/ .list-categories; mainPage adds Pornstars/Sites/Categories + "#networks"
+  (scrapes homepage a.sites__item). search(query,page) replaces single-arg; loadLinks hardened
+  (label quality, dedupe, get_file fallback, suspend emit). Build `:WowXXX:make` EXIT=0, cs3 46K.
+  Not committed/pushed (not requested).
