@@ -53,25 +53,33 @@ object GPAuth {
     const val KEY_EMAIL = "email"
 
     private const val TAG = "GooglePhotos"
+
+    /** Account-specific library link used after sign-in (Google Photos `/u/N/albums`). */
+    private const val DEFAULT_ALBUMS_URL = "https://photos.google.com/u/5/albums"
+
     /**
      * Google Photos sign-in entry points, tried in order.
      *
-     * `service=lh2` is the Google Photos service id; without it the sign-in flow
-     * ends on a generic Google page instead of returning to photos.google.com.
-     * The `dsh` session hash seen in browser URLs is generated per session, so it
-     * must not be hardcoded — Google adds a fresh one itself.
+     * Loading the account's albums URL signed out makes Google redirect to the
+     * Photos sign-in page itself (`service=lh2`, with a fresh `dsh` session hash),
+     * so that link is tried first. The explicit sign-in URLs are fallbacks; the
+     * `dsh` hash is per-session and must not be hardcoded.
      */
     private val WEB_LOGIN_URLS = listOf(
+        DEFAULT_ALBUMS_URL,
         "https://accounts.google.com/v3/signin/identifier" +
-            "?continue=https%3A%2F%2Fphotos.google.com%2Flogin" +
-            "&followup=https%3A%2F%2Fphotos.google.com%2Flogin" +
+            "?continue=https%3A%2F%2Fphotos.google.com%2Fu%2F5%2Falbums" +
+            "&followup=https%3A%2F%2Fphotos.google.com%2Fu%2F5%2Falbums" +
             "&osid=1&passive=1209600&service=lh2" +
             "&flowName=GlifWebSignIn&flowEntry=ServiceLogin",
         "https://accounts.google.com/ServiceLogin?service=lh2&passive=1209600&osid=1" +
-            "&continue=https%3A%2F%2Fphotos.google.com%2Flogin" +
-            "&followup=https%3A%2F%2Fphotos.google.com%2Flogin",
+            "&continue=https%3A%2F%2Fphotos.google.com%2Fu%2F5%2Falbums" +
+            "&followup=https%3A%2F%2Fphotos.google.com%2Fu%2F5%2Falbums",
         "https://photos.google.com/login",
     )
+
+    /** Extracts the `N` from a `https://photos.google.com/u/N/...` URL. */
+    private val ACCOUNT_INDEX_REGEX = Regex("/u/([0-9]+)(?:[/?#]|$)")
 
     private val AUTH_COOKIE_NAMES = setOf(
         "SID", "HSID", "SSID", "APISID", "SAPISID",
@@ -669,8 +677,18 @@ object GPAuth {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
         var currentPageUrl = ""
+        var detectedAccountIndex: Int? = null
         var loginAttempt = 0
         var flowActive = true
+
+        fun notePageUrl(url: String?) {
+            if (url.isNullOrBlank()) return
+            currentPageUrl = url
+            if (url.startsWith("https://photos.google.com")) {
+                ACCOUNT_INDEX_REGEX.find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?.let { detectedAccountIndex = it }
+            }
+        }
 
         fun loadLoginPage() {
             if (!flowActive || loginAttempt >= WEB_LOGIN_URLS.size) return
@@ -700,12 +718,12 @@ object GPAuth {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                if (!url.isNullOrBlank()) currentPageUrl = url
+                notePageUrl(url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (!url.isNullOrBlank()) currentPageUrl = url
+                notePageUrl(url)
             }
 
             override fun shouldOverrideUrlLoading(
@@ -840,6 +858,14 @@ object GPAuth {
             if (rawCookie.isBlank() || !looksLikeWebLogin(rawCookie)) return
             val normalized = normalizeCookieInput(rawCookie)
             if (normalized.isEmpty()) return
+            // Follow the account the sign-in landed on (e.g. /u/5/albums) so the
+            // API queries the same Google account that was just signed in.
+            detectedAccountIndex?.let { idx ->
+                if (idx != accountIndex(activity)) {
+                    setAccountIndex(idx, activity)
+                    Log.d(TAG, "sign-in: account index set to $idx from landing URL")
+                }
+            }
             setCookie(normalized, activity)
             setEmail(null, activity)
             toast(activity, "Signed in. Validating…")
