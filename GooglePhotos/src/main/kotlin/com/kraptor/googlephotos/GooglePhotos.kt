@@ -547,7 +547,13 @@ class GooglePhotos : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         return try {
-            if (isLoginUrl(data) || !isVideoUrl(data)) return false
+            if (isLoginUrl(data)) {
+                // Pressing Play on the login tile is another chance to show the
+                // sign-in dialog on hosts that do not open it from load().
+                GPAuth.requestSignInFromUi()
+                return false
+            }
+            if (!isVideoUrl(data)) return false
             val ref = parseVideoUrl(data) ?: return false
             val activeSession = session()
             if (activeSession == null) {

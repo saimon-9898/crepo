@@ -3,6 +3,7 @@ package com.kraptor.googlephotos
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
@@ -11,6 +12,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -98,10 +100,91 @@ object GPAuth {
     private var appContext: Context? = null
     private var activityRef: WeakReference<Activity>? = null
     private var settingsShowing = false
+    private var lifecycleHooked = false
 
     fun init(context: Context) {
-        appContext = context.applicationContext
+        val application = context.applicationContext
+        appContext = application
         findActivity(context)?.let { activityRef = WeakReference(it) }
+        hookActivityLifecycle(application)
+    }
+
+    /**
+     * Remembers the foreground Activity without referencing host classes.
+     *
+     * CloudStream/Kototoro may call `Plugin.load()` before any Activity is resumed
+     * (cold start), in which case the Context handed to the plugin is the
+     * Application, not an Activity. Those hosts never call `load()` again, so a
+     * Context captured once would leave the sign-in dialog without a window to
+     * show on. Lifecycle callbacks keep the reference current instead.
+     */
+    private fun hookActivityLifecycle(context: Context) {
+        if (lifecycleHooked) return
+        val application = context as? Application ?: return
+        runCatching {
+            application.registerActivityLifecycleCallbacks(
+                object : Application.ActivityLifecycleCallbacks {
+                    override fun onActivityResumed(activity: Activity) {
+                        activityRef = WeakReference(activity)
+                    }
+
+                    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+
+                    override fun onActivityStarted(activity: Activity) {}
+
+                    override fun onActivityPaused(activity: Activity) {}
+
+                    override fun onActivityStopped(activity: Activity) {}
+
+                    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+
+                    override fun onActivityDestroyed(activity: Activity) {
+                        if (activityRef?.get() === activity) activityRef = null
+                    }
+                },
+            )
+            lifecycleHooked = true
+            Log.d(TAG, "activity lifecycle hook installed")
+        }.onFailure {
+            Log.d(TAG, "activity lifecycle hook unavailable: ${it.message}")
+        }
+    }
+
+    /** The currently usable Activity, or null when the app has none in the foreground. */
+    private fun currentActivity(): Activity? {
+        activityRef?.get()?.let { activity ->
+            if (!activity.isFinishing && !activity.isDestroyed) return activity
+        }
+        // Fallback for hosts where the lifecycle hook was installed after the
+        // Activity had already resumed: CloudStream keeps it in CommonActivity.
+        runCatching {
+            val cls = Class.forName("com.lagradost.cloudstream3.CommonActivity")
+            val instance = cls.getField("INSTANCE").get(null)
+            val candidate = runCatching { cls.getMethod("getActivity").invoke(instance) }.getOrNull()
+                ?: runCatching { cls.getField("activity").get(instance) }.getOrNull()
+            val activity = candidate as? Activity ?: return@runCatching
+            if (activity.isFinishing || activity.isDestroyed) return@runCatching
+            activityRef = WeakReference(activity)
+            return activity
+        }
+        // Last resort: the framework's resumed activity record.
+        runCatching {
+            val threadClass = Class.forName("android.app.ActivityThread")
+            val thread = threadClass.getMethod("currentActivityThread").invoke(null)
+            val records = threadClass.getDeclaredField("mActivities")
+                .apply { isAccessible = true }
+                .get(thread) as? Map<*, *> ?: return@runCatching
+            for (record in records.values) {
+                if (record == null) continue
+                val activity = record.javaClass.getDeclaredField("activity")
+                    .apply { isAccessible = true }
+                    .get(record) as? Activity ?: continue
+                if (activity.isFinishing || activity.isDestroyed) continue
+                activityRef = WeakReference(activity)
+                return activity
+            }
+        }
+        return null
     }
 
     /**
@@ -111,15 +194,32 @@ object GPAuth {
      */
     fun requestSignInFromUi() {
         try {
-            Handler(Looper.getMainLooper()).post {
-                if (settingsShowing) return@post
-                val activity = activityRef?.get()?.takeIf { !it.isDestroyed }
-                if (activity == null) {
-                    Log.d(TAG, "requestSignInFromUi: no foreground activity available")
-                    return@post
+            val main = Handler(Looper.getMainLooper())
+            var attempts = 0
+            fun attempt() {
+                if (settingsShowing) return
+                val activity = currentActivity()
+                if (activity != null) {
+                    showSettings(activity) { requestHomeReload() }
+                    return
                 }
-                showSettings(activity) { requestHomeReload() }
+                // An Activity is normally resumed within a frame or two; retry
+                // briefly instead of silently doing nothing.
+                if (attempts++ < 10) {
+                    main.postDelayed({ attempt() }, 500L)
+                } else {
+                    Log.d(TAG, "requestSignInFromUi: no foreground activity available")
+                    appContext?.let {
+                        Toast.makeText(
+                            it,
+                            "Couldn't open the sign-in dialog. Open Kototoro/CloudStream settings → " +
+                                "Extensions → Google Photos → gear icon, or pull down on this page to refresh.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
             }
+            main.post { attempt() }
         } catch (e: Exception) {
             Log.d(TAG, "requestSignInFromUi failed: ${e.message}")
         }
