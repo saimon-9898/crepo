@@ -1,0 +1,845 @@
+package com.kraptor.googlephotos
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Message
+import android.text.InputType
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import com.lagradost.api.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Cookie/session storage and the extension settings UI.
+ *
+ * GooglePhotosPlugin calls [init] and [showSettings]; GooglePhotos reads
+ * [cookie], [accountIndex] and [userAgent].
+ */
+object GPAuth {
+    const val PREFS = "google_photos_settings"
+    const val KEY_COOKIE = "cookie"
+    const val KEY_ACCOUNT = "account_index"
+    const val KEY_EMAIL = "email"
+
+    private const val TAG = "GooglePhotos"
+    private const val WEB_LOGIN_URL =
+        "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fphotos.google.com%2F"
+
+    private val AUTH_COOKIE_NAMES = setOf(
+        "SID", "HSID", "SSID", "APISID", "SAPISID",
+        "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+    )
+
+    private val COLOR_BG = Color.parseColor("#1A1C1E")
+    private val COLOR_SURFACE = Color.parseColor("#2A2C2E")
+    private val COLOR_ACCENT = Color.parseColor("#4285F4")
+    private val COLOR_DANGER_BG = Color.parseColor("#331A1A")
+    private val COLOR_DANGER_FG = Color.parseColor("#FF8989")
+
+    private var appContext: Context? = null
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    private fun requireContext(context: Context? = null): Context =
+        context ?: appContext ?: error("GPAuth.init was not called")
+
+    fun prefs(context: Context? = null): SharedPreferences =
+        requireContext(context).getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun cookie(context: Context? = null): String =
+        prefs(context).getString(KEY_COOKIE, "")?.trim().orEmpty()
+
+    fun setCookie(cookie: String, context: Context? = null) {
+        prefs(context).edit().putString(KEY_COOKIE, cookie.trim()).apply()
+    }
+
+    fun hasCookie(context: Context? = null): Boolean = cookie(context).isNotEmpty()
+
+    fun clearCookie(context: Context? = null) {
+        prefs(context).edit().remove(KEY_COOKIE).remove(KEY_EMAIL).apply()
+    }
+
+    fun accountIndex(context: Context? = null): Int =
+        prefs(context).getString(KEY_ACCOUNT, "0")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+
+    fun setAccountIndex(index: Int, context: Context? = null) {
+        prefs(context).edit().putString(KEY_ACCOUNT, index.coerceAtLeast(0).toString()).apply()
+    }
+
+    fun email(context: Context? = null): String? =
+        prefs(context).getString(KEY_EMAIL, null)?.takeIf { it.isNotBlank() }
+
+    fun setEmail(value: String?, context: Context? = null) {
+        prefs(context).edit().putString(KEY_EMAIL, value.orEmpty()).apply()
+    }
+
+    fun userAgent(): String = GPApi.DEFAULT_UA
+
+    // ------------------------------------------------------------------ cookie input parsing
+
+    private fun cookiePairs(cookie: String): Map<String, String> {
+        val result = linkedMapOf<String, String>()
+        for (part in cookie.split(';')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val eq = trimmed.indexOf('=')
+            if (eq <= 0) continue
+            val name = trimmed.substring(0, eq).trim()
+            val value = trimmed.substring(eq + 1).trim()
+            if (name.isNotEmpty()) result[name] = value
+        }
+        return result
+    }
+
+    /** True when the string contains enough Google auth cookies to look like a signed-in session. */
+    fun looksValidCookie(cookie: String): Boolean {
+        val names = cookiePairs(cookie).keys
+        return names.count { it in AUTH_COOKIE_NAMES } >= 2
+    }
+
+    /** Strict check used by the WebView login flow (needs SID plus a session companion). */
+    private fun looksLikeWebLogin(cookie: String): Boolean {
+        val names = cookiePairs(cookie).keys
+        val hasPrimary = "SID" in names || "__Secure-1PSID" in names || "__Secure-3PSID" in names
+        val hasCompanion = "HSID" in names || "SSID" in names || "SAPISID" in names ||
+            "__Secure-1PAPISID" in names || "__Secure-3PAPISID" in names
+        return hasPrimary && hasCompanion
+    }
+
+    /** Accepts a raw Cookie header, a Netscape cookies.txt export, or cookie-editor JSON. */
+    fun normalizeCookieInput(raw: String): String {
+        val text = raw.trim().removePrefix("\uFEFF").trim()
+        if (text.isEmpty()) return ""
+
+        // 1) Cookie-Editor / browser JSON export.
+        if (text.startsWith("[") || (text.startsWith("{") && text.contains("\"cookies\""))) {
+            return parseJsonCookies(text).orEmpty()
+        }
+
+        // 2) Netscape cookies.txt export (tab separated, 7 columns).
+        val looksNetscape = text.contains("\t") && text.lineSequence().any { line ->
+            !line.trimStart().startsWith("#") && line.split('\t').size >= 7
+        }
+        if (looksNetscape) {
+            return parseNetscapeCookies(text)
+        }
+
+        // 3) Raw Cookie header (optionally prefixed with "Cookie:").
+        var header = text
+        if (header.startsWith("cookie:", ignoreCase = true)) {
+            header = header.substring("cookie:".length).trim()
+        }
+        val normalized = header
+            .replace("\r\n", "; ")
+            .replace('\n', ';')
+            .replace('\r', ';')
+        val parts = normalized.split(';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (parts.isNotEmpty()) return parts.joinToString("; ")
+        return header.replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun parseJsonCookies(text: String): String? {
+        return try {
+            val array: JSONArray = if (text.startsWith("[")) {
+                JSONArray(text)
+            } else {
+                JSONObject(text).optJSONArray("cookies") ?: return null
+            }
+            val pairs = linkedMapOf<String, String>()
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val name = obj.optString("name", "").trim()
+                val value = obj.optString("value", "")
+                if (name.isEmpty()) continue
+                val domain = obj.optString("domain", "").lowercase()
+                if (domain.isNotEmpty() && !domain.contains("google.com")) continue
+                pairs[name] = value
+            }
+            if (pairs.isEmpty()) null else pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun parseNetscapeCookies(text: String): String {
+        val pairs = linkedMapOf<String, String>()
+        val nowSeconds = System.currentTimeMillis() / 1000L
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val cols = rawLine.split('\t')
+            if (cols.size < 7) continue
+            val domain = cols[0].trim().lowercase()
+            if (!domain.contains("google.com")) continue
+            val expires = cols[4].trim().toLongOrNull() ?: 0L
+            if (expires > 0L && expires < nowSeconds) continue
+            val name = cols[5].trim()
+            val value = cols[6].trim()
+            if (name.isNotEmpty()) pairs[name] = value
+        }
+        return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    // ------------------------------------------------------------------ settings UI
+
+    private fun dp(activity: Activity, value: Int): Int =
+        (value * activity.resources.displayMetrics.density).toInt()
+
+    private fun roundedDrawable(activity: Activity, color: Int, radiusDp: Int = 12): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(activity, radiusDp).toFloat()
+            setColor(color)
+        }
+
+    private fun applyTvFocus(activity: Activity, view: View, drawable: GradientDrawable) {
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        view.setOnFocusChangeListener { v, hasFocus ->
+            drawable.setStroke(dp(activity, if (hasFocus) 3 else 0), if (hasFocus) Color.WHITE else Color.TRANSPARENT)
+            v.scaleX = if (hasFocus) 1.03f else 1f
+            v.scaleY = if (hasFocus) 1.03f else 1f
+        }
+    }
+
+    private fun makeButton(
+        activity: Activity,
+        text: String,
+        bg: Int,
+        fg: Int,
+    ): Button {
+        val drawable = roundedDrawable(activity, bg, 12)
+        return Button(activity).apply {
+            this.text = text
+            isAllCaps = false
+            textSize = 15f
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            background = drawable
+            setPadding(dp(activity, 14), dp(activity, 10), dp(activity, 14), dp(activity, 10))
+            minimumHeight = dp(activity, 48)
+            applyTvFocus(activity, this, drawable)
+        }
+    }
+
+    private fun makeLabel(activity: Activity, text: String, color: Int = Color.WHITE, size: Float = 14f): TextView =
+        TextView(activity).apply {
+            this.text = text
+            setTextColor(color)
+            textSize = size
+        }
+
+    private fun statusText(context: Context): String {
+        val c = cookie(context)
+        if (c.isEmpty()) return "Not signed in — sign in below."
+        val mail = email(context)
+        val idx = accountIndex(context)
+        return buildString {
+            append(if (mail.isNullOrBlank()) "Signed in (email unknown)" else "Signed in as $mail")
+            append(" · cookies stored on this device only")
+            if (idx > 0) append(" · account index $idx")
+        }
+    }
+
+    private fun toast(activity: Activity, message: String, long: Boolean = false) {
+        try {
+            Toast.makeText(activity, message, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Log.d(TAG, "toast failed: ${e.message}")
+        }
+    }
+
+    /** Unwraps a ContextThemeWrapper/ContextWrapper chain to find the hosting Activity. */
+    private fun findActivity(context: Context?): Activity? {
+        var current = context
+        var guard = 0
+        while (current != null && guard++ < 10) {
+            if (current is Activity) return current
+            current = (current as? ContextWrapper)?.baseContext
+        }
+        return null
+    }
+
+    fun showSettings(activityContext: Context, onSaved: () -> Unit) {
+        val activity = findActivity(activityContext)
+        if (activity == null) {
+            Toast.makeText(
+                activityContext,
+                "Open Google Photos settings from the app to sign in.",
+                Toast.LENGTH_LONG,
+            ).show()
+            Log.d(TAG, "showSettings: context is not an Activity")
+            return
+        }
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedDrawable(activity, COLOR_BG, 20)
+            setPadding(dp(activity, 20), dp(activity, 20), dp(activity, 20), dp(activity, 20))
+        }
+
+        root.addView(makeLabel(activity, "Google Photos", Color.WHITE, 20f).apply {
+            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            setPadding(0, 0, 0, dp(activity, 8))
+        })
+
+        val statusView = makeLabel(activity, statusText(activity), Color.parseColor("#B8BDC4"), 13f).apply {
+            setPadding(0, 0, 0, dp(activity, 14))
+        }
+        root.addView(statusView)
+
+        fun refreshStatus() {
+            statusView.text = statusText(activity)
+        }
+
+        // Account index field.
+        root.addView(makeLabel(activity, "Account index (0 = first Google account)", Color.parseColor("#8A9099"), 11f).apply {
+            setPadding(0, 0, 0, dp(activity, 4))
+        })
+        val indexEdit = EditText(activity).apply {
+            setText(accountIndex(activity).toString())
+            hint = "0"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            textSize = 14f
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setPadding(dp(activity, 12), dp(activity, 12), dp(activity, 12), dp(activity, 12))
+            val drawable = roundedDrawable(activity, COLOR_SURFACE, 8)
+            background = drawable
+            applyTvFocus(activity, this, drawable)
+        }
+        root.addView(
+            indexEdit,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(activity, 14)
+            },
+        )
+
+        fun saveAccountIndexFromField() {
+            val value = indexEdit.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            setAccountIndex(value, activity)
+        }
+
+        fun addButton(button: Button) {
+            root.addView(
+                button,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(activity, 10)
+                },
+            )
+        }
+
+        val signInBtn = makeButton(activity, "Sign in with Google", COLOR_ACCENT, Color.WHITE)
+        val pasteBtn = makeButton(activity, "Paste cookies", COLOR_SURFACE, Color.WHITE)
+        val validateBtn = makeButton(activity, "Validate session", COLOR_SURFACE, Color.WHITE)
+        val logoutBtn = makeButton(activity, "Log out", COLOR_DANGER_BG, COLOR_DANGER_FG)
+        val closeBtn = makeButton(activity, "Close", COLOR_SURFACE, Color.WHITE)
+
+        addButton(signInBtn)
+        addButton(pasteBtn)
+        addButton(validateBtn)
+        addButton(logoutBtn)
+
+        root.addView(makeLabel(
+            activity,
+            "Tip: if Google blocks the embedded sign-in (“browser may not be secure”), " +
+                "export cookies.txt from a desktop browser where photos.google.com is open and use “Paste cookies”. " +
+                "Cookies are stored only on this device.",
+            Color.parseColor("#8A9099"),
+            11f,
+        ).apply {
+            setPadding(0, dp(activity, 2), 0, dp(activity, 14))
+        })
+
+        addButton(closeBtn)
+
+        val scroll = ScrollView(activity).apply {
+            addView(root)
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+
+        val dialog = AlertDialog.Builder(activity)
+            .setView(scroll)
+            .setCancelable(true)
+            .create()
+
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        signInBtn.setOnClickListener {
+            saveAccountIndexFromField()
+            openWebviewLogin(activity) {
+                refreshStatus()
+                onSaved()
+            }
+        }
+
+        pasteBtn.setOnClickListener {
+            saveAccountIndexFromField()
+            showPasteDialog(activity) {
+                refreshStatus()
+                onSaved()
+            }
+        }
+
+        validateBtn.setOnClickListener {
+            saveAccountIndexFromField()
+            if (cookie(activity).isEmpty()) {
+                toast(activity, "No cookies saved. Sign in or paste cookies first.", long = true)
+                return@setOnClickListener
+            }
+            toast(activity, "Validating session…")
+            validateAndSaveEmail(activity) { ok, mail ->
+                if (ok) {
+                    toast(activity, if (!mail.isNullOrBlank()) "Session OK: $mail" else "Session OK")
+                    refreshStatus()
+                    onSaved()
+                } else {
+                    toast(activity, "Session invalid or expired", long = true)
+                    refreshStatus()
+                }
+            }
+        }
+
+        logoutBtn.setOnClickListener {
+            clearCookie(activity)
+            clearWebViewCookies()
+            refreshStatus()
+            toast(activity, "Logged out")
+            onSaved()
+        }
+
+        closeBtn.setOnClickListener {
+            saveAccountIndexFromField()
+            dialog.dismiss()
+        }
+
+        dialog.setOnDismissListener {
+            saveAccountIndexFromField()
+        }
+
+        try {
+            dialog.show()
+        } catch (e: Exception) {
+            Log.d(TAG, "showSettings: dialog.show failed: ${e.message}")
+            return
+        }
+        val width = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
+            .coerceAtMost(dp(activity, 560))
+        dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.window?.decorView?.requestFocus()
+        try {
+            signInBtn.requestFocus()
+        } catch (e: Exception) {
+            Log.d(TAG, "requestFocus failed: ${e.message}")
+        }
+    }
+
+    // ------------------------------------------------------------------ paste cookies dialog
+
+    private fun showPasteDialog(activity: Activity, onSaved: () -> Unit) {
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(activity, 20), dp(activity, 12), dp(activity, 20), dp(activity, 8))
+        }
+        container.addView(makeLabel(
+            activity,
+            "Paste a raw Cookie header, a Netscape cookies.txt export, or a cookie-editor JSON array. " +
+                "Entries are filtered to google.com automatically.",
+            Color.parseColor("#B8BDC4"),
+            12f,
+        ).apply {
+            setPadding(0, 0, 0, dp(activity, 8))
+        })
+
+        val edit = EditText(activity).apply {
+            setText(cookie(activity))
+            hint = "Cookie: SID=…; HSID=…; SSID=…"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            textSize = 13f
+            minLines = 6
+            maxLines = 12
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setPadding(dp(activity, 12), dp(activity, 12), dp(activity, 12), dp(activity, 12))
+            background = roundedDrawable(activity, COLOR_SURFACE, 8)
+        }
+        val editScroll = ScrollView(activity).apply {
+            addView(edit)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(activity, 180),
+            )
+        }
+        container.addView(editScroll)
+
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Paste Google cookies")
+            .setView(container)
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                val raw = edit.text?.toString().orEmpty()
+                val normalized = normalizeCookieInput(raw)
+                if (normalized.isEmpty()) {
+                    toast(activity, "No cookie entered", long = true)
+                    return@setOnClickListener
+                }
+                if (!looksValidCookie(normalized) && !normalized.contains("SID=")) {
+                    toast(activity, "That doesn't look like a Google cookie (missing SID). Not saved.", long = true)
+                    return@setOnClickListener
+                }
+                setCookie(normalized, activity)
+                setEmail(null, activity)
+                toast(activity, "Cookies saved. Validating…")
+                dialog.dismiss()
+                validateAndSaveEmail(activity) { ok, mail ->
+                    if (ok) {
+                        toast(activity, if (!mail.isNullOrBlank()) "Session OK: $mail" else "Session OK", long = true)
+                    } else {
+                        toast(activity, "Cookies saved, but validation failed. They may be expired or incomplete.", long = true)
+                    }
+                    onSaved()
+                }
+            }
+        }
+
+        try {
+            dialog.show()
+        } catch (e: Exception) {
+            Log.d(TAG, "showPasteDialog: dialog.show failed: ${e.message}")
+            return
+        }
+        val width = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
+            .coerceAtMost(dp(activity, 560))
+        dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    // ------------------------------------------------------------------ session validation
+
+    private fun validateAndSaveEmail(activity: Activity, onResult: (Boolean, String?) -> Unit) {
+        val cookieValue = cookie(activity)
+        val account = accountIndex(activity)
+        if (cookieValue.isEmpty()) {
+            onResult(false, null)
+            return
+        }
+        val scope = CoroutineScope(Dispatchers.Main)
+        scope.launch {
+            val session = withContext(Dispatchers.IO) {
+                try {
+                    GPApi.bootstrap(cookieValue, account, GPApi.DEFAULT_UA)
+                } catch (e: Exception) {
+                    Log.d(TAG, "validate failed: ${e.message}")
+                    null
+                }
+            }
+            if (session != null) {
+                session.email?.let { setEmail(it, activity) }
+            }
+            val alive = try {
+                !activity.isFinishing && !activity.isDestroyed
+            } catch (e: Exception) {
+                true
+            }
+            if (alive) {
+                if (session != null) onResult(true, session.email) else onResult(false, null)
+            } else {
+                Log.d(TAG, "validate finished after activity closed: ${if (session != null) "ok" else "failed"}")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ WebView login
+
+    private fun clearWebViewCookies() {
+        try {
+            val cm = CookieManager.getInstance()
+            val urls = listOf(
+                "https://photos.google.com",
+                "https://accounts.google.com",
+                "https://www.google.com",
+                "https://google.com",
+            )
+            for (url in urls) {
+                val cookies = cm.getCookie(url) ?: continue
+                for (pair in cookies.split(';')) {
+                    val name = pair.substringBefore('=', "").trim()
+                    if (name.isEmpty()) continue
+                    try {
+                        val secure = if (name.startsWith("__Secure-") || name.startsWith("__Host-")) "; Secure" else ""
+                        val expired = "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; path=/$secure"
+                        cm.setCookie(url, expired)
+                        if (!name.startsWith("__Host-")) {
+                            cm.setCookie(url, "$expired; domain=.google.com")
+                        }
+                    } catch (e: Exception) {
+                        Log.d(TAG, "clear cookie '$name' failed: ${e.message}")
+                    }
+                }
+            }
+            cm.flush()
+        } catch (e: Exception) {
+            Log.d(TAG, "clearWebViewCookies failed: ${e.message}")
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun openWebviewLogin(activity: Activity, onDone: () -> Unit) {
+        val webView = try {
+            WebView(activity)
+        } catch (e: Exception) {
+            Log.d(TAG, "WebView unavailable: ${e.message}")
+            toast(activity, "WebView is unavailable on this device. Use “Paste cookies” instead.", long = true)
+            return
+        }
+        webView.apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            settings.setSupportMultipleWindows(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            settings.setNeedInitialFocus(true)
+            settings.userAgentString = GPApi.DEFAULT_UA
+            setBackgroundColor(Color.BLACK)
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+        var currentPageUrl = ""
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (!url.isNullOrBlank()) currentPageUrl = url
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (!url.isNullOrBlank()) currentPageUrl = url
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?,
+            ): Boolean {
+                // Keep popup windows (account chooser / consent) inside the same WebView.
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                transport.webView = view
+                resultMsg.sendToTarget()
+                return true
+            }
+        }
+
+        // D-pad center/enter triggers a click on the focused DOM element (TV usability).
+        webView.setOnKeyListener { v, keyCode, event ->
+            if (event.action == KeyEvent.ACTION_DOWN &&
+                (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
+            ) {
+                (v as? WebView)?.evaluateJavascript(
+                    "(function(){var el=document.activeElement;if(!el)return;" +
+                        "var o={bubbles:true,cancelable:true,view:window};" +
+                        "el.dispatchEvent(new MouseEvent('mousedown',o));" +
+                        "el.dispatchEvent(new MouseEvent('mouseup',o));" +
+                        "el.dispatchEvent(new MouseEvent('click',o));})();",
+                    null,
+                )
+                true
+            } else {
+                false
+            }
+        }
+
+        val container = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+        }
+        container.addView(
+            webView,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+
+        val buttonRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#111214"))
+            setPadding(dp(activity, 8), dp(activity, 8), dp(activity, 8), dp(activity, 8))
+        }
+
+        val doneBtn = makeButton(activity, "I'm done — use current cookies", COLOR_ACCENT, Color.WHITE)
+        val cancelBtn = makeButton(activity, "Cancel", COLOR_SURFACE, Color.WHITE)
+        buttonRow.addView(
+            doneBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(activity, 8)
+            },
+        )
+        buttonRow.addView(
+            cancelBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        container.addView(
+            buttonRow,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+
+        val dialog = AlertDialog.Builder(activity)
+            .setView(container)
+            .setCancelable(false)
+            .create()
+
+        var pollJob: Job? = null
+        var handled = false
+
+        fun finishAndDismiss() {
+            runCatching { dialog.dismiss() }
+        }
+
+        fun processCookie(rawCookie: String, dismiss: Boolean) {
+            if (rawCookie.isBlank() || !looksLikeWebLogin(rawCookie)) return
+            val normalized = normalizeCookieInput(rawCookie)
+            if (normalized.isEmpty()) return
+            setCookie(normalized, activity)
+            setEmail(null, activity)
+            toast(activity, "Signed in. Validating…")
+            if (dismiss) finishAndDismiss()
+            if (!handled) {
+                handled = true
+                validateAndSaveEmail(activity) { ok, mail ->
+                    if (ok) {
+                        toast(
+                            activity,
+                            if (!mail.isNullOrBlank()) "Signed in as $mail" else "Session OK",
+                            long = true,
+                        )
+                    } else {
+                        toast(
+                            activity,
+                            "Cookies captured, but Google rejected the session. Try again or use Paste cookies.",
+                            long = true,
+                        )
+                    }
+                    onDone()
+                }
+            }
+        }
+
+        doneBtn.setOnClickListener {
+            val raw = CookieManager.getInstance().getCookie("https://photos.google.com") ?: ""
+            if (looksLikeWebLogin(raw)) {
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (e: Exception) {
+                    Log.d(TAG, "cookie flush failed: ${e.message}")
+                }
+                processCookie(raw, true)
+            } else {
+                toast(
+                    activity,
+                    "Not signed in yet — finish Google sign-in first, or use Paste cookies.",
+                    long = true,
+                )
+            }
+        }
+
+        cancelBtn.setOnClickListener { finishAndDismiss() }
+
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.BLACK))
+            setDimAmount(1.0f)
+            setLayout(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
+        }
+
+        dialog.setOnShowListener {
+            dialog.window?.setLayout(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
+            webView.requestFocus()
+        }
+
+        dialog.setOnDismissListener {
+            pollJob?.cancel()
+            runCatching {
+                webView.stopLoading()
+                webView.loadUrl("about:blank")
+                container.removeView(webView)
+                webView.destroy()
+            }
+        }
+
+        try {
+            dialog.show()
+        } catch (e: Exception) {
+            Log.d(TAG, "openWebviewLogin: dialog.show failed: ${e.message}")
+            runCatching { webView.destroy() }
+            return
+        }
+        runCatching { webView.loadUrl(WEB_LOGIN_URL) }
+            .onFailure {
+                Log.d(TAG, "webView.loadUrl failed: ${it.message}")
+                finishAndDismiss()
+            }
+
+        pollJob = CoroutineScope(Dispatchers.Main).launch {
+            while (!handled && dialog.isShowing) {
+                delay(2000)
+                if (handled || !dialog.isShowing) break
+                val onPhotos = currentPageUrl.startsWith("https://photos.google.com")
+                val raw = CookieManager.getInstance().getCookie("https://photos.google.com") ?: ""
+                if (onPhotos && looksLikeWebLogin(raw)) {
+                    try {
+                        CookieManager.getInstance().flush()
+                    } catch (e: Exception) {
+                        Log.d(TAG, "cookie flush failed: ${e.message}")
+                    }
+                    processCookie(raw, true)
+                    break
+                }
+            }
+        }
+    }
+}
