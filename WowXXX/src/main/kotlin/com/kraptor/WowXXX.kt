@@ -193,9 +193,10 @@ class WowXXX : MainAPI() {
                 return newSearchResponseList(listOf(card), false)
             }
 
-            // Plain query: video-page tags are plain names now, so resolve them here.
-            // An exact category name opens its category page (paginated like the web);
-            // an exact model/channel/network name opens that entity page first.
+            // Plain query: listing-page tags are short plain labels (chip/sort names),
+            // so resolve them against the most recently loaded listing first, then
+            // globally: exact category -> category page; exact entity -> entity page.
+            contextualCard(q)?.let { return newSearchResponseList(listOf(it), false) }
             ensureCategoryIndex()
             val categoryUrl = synchronized(cacheLock) { categoryIndex?.get(q.lowercase()) }
             if (categoryUrl != null) {
@@ -213,6 +214,60 @@ class WowXXX : MainAPI() {
             newSearchResponseList(items, doc?.let { hasNextPage(it) } ?: false)
         } catch (e: Exception) {
             newSearchResponseList(emptyList(), false)
+        }
+    }
+
+    /**
+     * Short plain chip/sort tags are scoped by the listing page the user is on
+     * (set in loadListing, cleared by video/directory loads). E.g. plain "Facial"
+     * while viewing a model page -> /models/<slug>/facial/[sort]/, preserving sort.
+     */
+    private suspend fun contextualCard(q: String): SearchResponse? {
+        val ctx = lastListing ?: return null
+        val slug = ctx.slug ?: return null
+        val ql = q.lowercase()
+        fun card(url: String): SearchResponse {
+            cacheLast(q, url)
+            return newMovieSearchResponse(q, url, TvType.NSFW) {}
+        }
+        val sortSlug = if (ql in SORT_LABELS) sortSlugForLabel(q) else null
+        return when (ctx.kind) {
+            Kind.MODEL -> {
+                val sortPart = ctx.sortSlug?.let { "$it/" } ?: ""
+                when {
+                    ql == "all videos" -> card("$mainUrl/models/$slug/$sortPart")
+                    ql in ctx.chipLabels -> card("$mainUrl/models/$slug/${slugify(q)}/$sortPart")
+                    sortSlug != null -> card(
+                        "$mainUrl/models/$slug/" +
+                            (ctx.categorySlug?.let { "$it/" } ?: "") + "$sortSlug/"
+                    )
+                    else -> null
+                }
+            }
+            Kind.SITE -> when {
+                ql in ctx.chipLabels -> {
+                    val s = slugify(q)
+                    val flat = s.replace("-", "")
+                    (cachedEntity(q) ?: probeUrl(
+                        listOf("sites/$s", "sites/$s-com", "sites/$flat", "sites/$flat-com")
+                    ))?.let { card(it) }
+                }
+                sortSlug != null -> card("$mainUrl/sites/$slug/$sortSlug/")
+                else -> null
+            }
+            Kind.NETWORK -> when {
+                ql in ctx.chipLabels -> {
+                    val s = slugify(q)
+                    val flat = s.replace("-", "")
+                    (cachedEntity(q) ?: probeUrl(
+                        listOf("sites/$s", "sites/$s-com", "sites/$flat", "sites/$flat-com")
+                    ))?.let { card(it) }
+                }
+                sortSlug != null -> card("$mainUrl/networks/$slug/$sortSlug/")
+                else -> null
+            }
+            Kind.CATEGORY -> if (sortSlug != null) card("$mainUrl/categories/$slug/$sortSlug/") else null
+            else -> null
         }
     }
 
@@ -375,6 +430,7 @@ class WowXXX : MainAPI() {
     }
 
     private suspend fun loadVideo(url: String): LoadResponse? {
+        lastListing = null // plain tags on a video page are global, not listing-scoped
         val doc = getDoc(url) ?: return null
         if (isNotFound(doc)) return null
 
@@ -549,10 +605,9 @@ class WowXXX : MainAPI() {
         recommendations.addAll(allVideos.values)
         nextPageCard(doc)?.let { recommendations.add(it) }
 
-        // Every web chip + sort also becomes a tappable tag (the row Kotoro shows
-        // prominently under the description). Model category tags use the
-        // "<Name> · Category: X" form so taps stay model-scoped; sibling/member
-        // site and related-category tags are plain names resolved by search().
+        // Short plain chip/sort labels as tags (flow several per row like the web).
+        // Taps resolve contextually against this listing in search() (see LastListing),
+        // and the plain text matches the chip card names in recommendations.
         val chipLabels = doc.select(".tags-related a.tags__item")
             .map { it.attr("title").trim().ifBlank { it.text().trim() } }
             .filter { it.isNotBlank() }
@@ -561,29 +616,35 @@ class WowXXX : MainAPI() {
         val sortLabels = (listOfNotNull(currentSortLabel) +
             doc.select(".sort ul a").map { it.text().trim() }.filter { it.isNotBlank() }).distinct()
 
+        lastListing = LastListing(
+            route.kind, route.slug,
+            chipLabels.map { it.lowercase() }.toSet(),
+            sortLabels.map { it.lowercase() }.toSet(),
+            route.categorySlug, route.sortSlug
+        )
+
         val tags = buildList {
             when (route.kind) {
                 Kind.MODEL -> {
                     add(title)
-                    chipLabels.filter { it != "All Videos" }
-                        .forEach { add("$title · Category: $it") }
-                    sortLabels.forEach { add("$title · Sort: $it") }
+                    addAll(chipLabels)
+                    addAll(sortLabels)
                 }
                 Kind.SITE -> {
                     add(title)
-                    chipLabels.filter { it != "All Network Videos" }.forEach { add(it) }
-                    sortLabels.forEach { add("$title · Sort: $it") }
+                    addAll(chipLabels.filter { it != "All Network Videos" })
+                    addAll(sortLabels)
                 }
                 Kind.NETWORK -> {
                     val clean = title.removeSuffix(" Network").trim().ifBlank { title }
                     add(clean)
-                    chipLabels.filter { it != "All Network Videos" }.forEach { add(it) }
-                    sortLabels.forEach { add("$clean · Sort: $it") }
+                    addAll(chipLabels.filter { it != "All Network Videos" })
+                    addAll(sortLabels)
                 }
                 Kind.CATEGORY -> {
                     add(title)
-                    chipLabels.forEach { add(it) }
-                    sortLabels.forEach { add("$title · Sort: $it") }
+                    addAll(chipLabels)
+                    addAll(sortLabels)
                 }
                 else -> add(title)
             }
@@ -603,6 +664,7 @@ class WowXXX : MainAPI() {
     }
 
     private suspend fun loadModelsDir(url: String): LoadResponse? {
+        lastListing = null
         val doc = getDoc(url) ?: return null
         if (isNotFound(doc)) return null
         val h1 = doc.selectFirst("h1")?.text()?.replace(Regex("\\s+"), " ")?.trim()
@@ -619,6 +681,7 @@ class WowXXX : MainAPI() {
     }
 
     private suspend fun loadSitesDir(url: String): LoadResponse? {
+        lastListing = null
         val doc = getDoc(url) ?: return null
         if (isNotFound(doc)) return null
         val h1 = doc.selectFirst("h1")?.text()?.replace(Regex("\\s+"), " ")?.trim()
@@ -635,6 +698,7 @@ class WowXXX : MainAPI() {
     }
 
     private suspend fun loadCategoriesDir(url: String): LoadResponse? {
+        lastListing = null
         val doc = getDoc(url) ?: return null
         if (isNotFound(doc)) return null
         val cards = doc.categoryDirCards()
@@ -878,5 +942,23 @@ class WowXXX : MainAPI() {
 
         @Volatile
         private var categoryIndex: Map<String, String>? = null
+
+        private val SORT_LABELS = setOf(
+            "latest", "most viewed", "top rated", "most relevant",
+            "last updated", "newest", "popular", "most popular", "relevance"
+        )
+
+        /** Most recently loaded listing, used to scope short plain chip/sort tag taps. */
+        @Volatile
+        private var lastListing: LastListing? = null
+
+        private data class LastListing(
+            val kind: Kind,
+            val slug: String?,
+            val chipLabels: Set<String>,
+            val sortLabels: Set<String>,
+            val categorySlug: String?,
+            val sortSlug: String?
+        )
     }
 }

@@ -250,3 +250,11 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   `<Name> · Sort: X` for ALL chips (pattern-A search preserves the other dimension, e.g.
   `/models/giselle-palmer/facial/latest-updates/`); site/network sibling/member names plain;
   category related names plain. Tag row is the prominent surface in Kotoro details.
+- **WowXXX v6 short tags + context resolution (user screenshot):** v5's long
+  "Name · Category: X" tags took one row each and Kotoro showed a search popup (no card-name
+  match). Now listing tags are SHORT plain labels (chip names + sort labels, flow several per
+  row like web). `search()` resolves them against companion `lastListing` (set in loadListing,
+  cleared on video/dir loads): model chip -> `/models/<slug>/<cat>/[sort]/`, sort label ->
+  preserve category, site/network chips -> sibling site probe. Plain tag text now equals the
+  chip card names in recommendations, so Kotoro can open the card directly. True in-place
+  refilter of the same details screen is impossible provider-side (static load result).
