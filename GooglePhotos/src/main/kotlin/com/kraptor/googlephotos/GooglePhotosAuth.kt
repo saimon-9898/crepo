@@ -19,6 +19,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -50,8 +53,25 @@ object GPAuth {
     const val KEY_EMAIL = "email"
 
     private const val TAG = "GooglePhotos"
-    private const val WEB_LOGIN_URL =
-        "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fphotos.google.com%2F"
+    /**
+     * Google Photos sign-in entry points, tried in order.
+     *
+     * `service=lh2` is the Google Photos service id; without it the sign-in flow
+     * ends on a generic Google page instead of returning to photos.google.com.
+     * The `dsh` session hash seen in browser URLs is generated per session, so it
+     * must not be hardcoded — Google adds a fresh one itself.
+     */
+    private val WEB_LOGIN_URLS = listOf(
+        "https://accounts.google.com/v3/signin/identifier" +
+            "?continue=https%3A%2F%2Fphotos.google.com%2Flogin" +
+            "&followup=https%3A%2F%2Fphotos.google.com%2Flogin" +
+            "&osid=1&passive=1209600&service=lh2" +
+            "&flowName=GlifWebSignIn&flowEntry=ServiceLogin",
+        "https://accounts.google.com/ServiceLogin?service=lh2&passive=1209600&osid=1" +
+            "&continue=https%3A%2F%2Fphotos.google.com%2Flogin" +
+            "&followup=https%3A%2F%2Fphotos.google.com%2Flogin",
+        "https://photos.google.com/login",
+    )
 
     private val AUTH_COOKIE_NAMES = setOf(
         "SID", "HSID", "SSID", "APISID", "SAPISID",
@@ -649,6 +669,33 @@ object GPAuth {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
         var currentPageUrl = ""
+        var loginAttempt = 0
+        var flowActive = true
+
+        fun loadLoginPage() {
+            if (!flowActive || loginAttempt >= WEB_LOGIN_URLS.size) return
+            val url = WEB_LOGIN_URLS[loginAttempt++]
+            Log.d(TAG, "sign-in: loading page $loginAttempt/${WEB_LOGIN_URLS.size}")
+            runCatching { webView.loadUrl(url) }
+                .onFailure {
+                    Log.d(TAG, "sign-in: loadUrl failed: ${it.message}")
+                    loadLoginPage()
+                }
+        }
+
+        fun handleLoginHttpFailure(reason: String) {
+            if (!flowActive) return
+            if (loginAttempt < WEB_LOGIN_URLS.size) {
+                toast(activity, "Google sign-in page failed ($reason). Trying another link…", long = true)
+                loadLoginPage()
+            } else {
+                toast(
+                    activity,
+                    "Couldn't open Google sign-in ($reason). Use “Paste cookies” instead.",
+                    long = true,
+                )
+            }
+        }
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -659,6 +706,54 @@ object GPAuth {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (!url.isNullOrBlank()) currentPageUrl = url
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): Boolean {
+                val url = request?.url?.toString().orEmpty()
+                if (url.startsWith("http://") || url.startsWith("https://")) return false
+                // Don't let intent://, market:// etc. break the sign-in WebView.
+                Log.d(TAG, "sign-in: blocked non-http link ${url.take(40)}")
+                return true
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame != true) return
+                val desc = error?.description?.toString().orEmpty()
+                Log.d(TAG, "sign-in: page error ${error?.errorCode} $desc")
+                handleLoginHttpFailure(desc.ifBlank { "network error" })
+            }
+
+            @Suppress("DEPRECATION", "OverridingDeprecatedMember")
+            override fun onReceivedError(
+                view: WebView?,
+                errorCode: Int,
+                description: String?,
+                failingUrl: String?,
+            ) {
+                super.onReceivedError(view, errorCode, description, failingUrl)
+                // Legacy callback for API < 23 devices.
+                Log.d(TAG, "sign-in: page error (legacy) $errorCode ${description.orEmpty()}")
+                handleLoginHttpFailure(description?.ifBlank { "network error" } ?: "network error")
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (request?.isForMainFrame != true) return
+                val code = errorResponse?.statusCode ?: 0
+                Log.d(TAG, "sign-in: page http error $code")
+                if (code >= 400) handleLoginHttpFailure("HTTP $code")
             }
         }
 
@@ -802,6 +897,7 @@ object GPAuth {
         }
 
         dialog.setOnDismissListener {
+            flowActive = false
             pollJob?.cancel()
             runCatching {
                 webView.stopLoading()
@@ -818,11 +914,7 @@ object GPAuth {
             runCatching { webView.destroy() }
             return
         }
-        runCatching { webView.loadUrl(WEB_LOGIN_URL) }
-            .onFailure {
-                Log.d(TAG, "webView.loadUrl failed: ${it.message}")
-                finishAndDismiss()
-            }
+        loadLoginPage()
 
         pollJob = CoroutineScope(Dispatchers.Main).launch {
             while (!handled && dialog.isShowing) {
