@@ -332,7 +332,10 @@ class WowXXX : MainAPI() {
             "Category" -> {
                 val catSlug = slugify(value)
                 when (route.kind) {
-                    Kind.MODEL -> build(catSlug, route.sortSlug, null)
+                    Kind.MODEL -> build(
+                        if (value.equals("All Videos", ignoreCase = true)) null else catSlug,
+                        route.sortSlug, null
+                    )
                     Kind.CATEGORY -> {
                         val r = parseRoute("$mainUrl/categories/$catSlug/")
                         val saved = cachedLast(value) ?: "$mainUrl/categories/$catSlug/"
@@ -511,7 +514,8 @@ class WowXXX : MainAPI() {
                 pageDoc.videoCards().forEach { card ->
                     if (allVideos.putIfAbsent(card.url, card) == null) added++
                 }
-                if (added == 0) break
+                // Page 1 is pre-seeded above, so added==0 there is expected — never stop on p==1.
+                if (added == 0 && p > 1) break
                 if (!hasNextPage(pageDoc)) break
                 delay(200)
             }
@@ -524,51 +528,62 @@ class WowXXX : MainAPI() {
             }
         }
 
-        val recommendations = mutableListOf<SearchResponse>()
-        recommendations.addAll(allVideos.values)
-
         // Chips: exact scraped hrefs, synced with the web page.
         val chipCards = doc.select(".tags-related a.tags__item").mapNotNull { a ->
             val href = fixUrl(a.attr("href").trim()).takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val label = a.attr("title").trim().ifBlank { a.text().trim() }.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val cardName = label
             cacheEntity(label, href)
-            newMovieSearchResponse(cardName, href, TvType.NSFW) {}
+            newMovieSearchResponse(label, href, TvType.NSFW) {}
         }.distinctBy { it.url to it.name }
-        recommendations.addAll(chipCards)
 
         // Sorts: exact scraped hrefs.
         val sortCards = sortCardsOf(doc, url)
+
+        // Recommendations order: chips + sorts first (web-style navigation on top),
+        // then the videos grid, then Next Page.
+        val recommendations = mutableListOf<SearchResponse>()
+        recommendations.addAll(chipCards)
         sortCards.forEach { card ->
             if (recommendations.none { it.url == card.url && it.name == card.name }) recommendations.add(card)
         }
-
+        recommendations.addAll(allVideos.values)
         nextPageCard(doc)?.let { recommendations.add(it) }
+
+        // Every web chip + sort also becomes a tappable tag (the row Kotoro shows
+        // prominently under the description). Model category tags use the
+        // "<Name> · Category: X" form so taps stay model-scoped; sibling/member
+        // site and related-category tags are plain names resolved by search().
+        val chipLabels = doc.select(".tags-related a.tags__item")
+            .map { it.attr("title").trim().ifBlank { it.text().trim() } }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val currentSortLabel = doc.selectFirst(".sort strong")?.text()?.trim()?.takeIf { it.isNotBlank() }
+        val sortLabels = (listOfNotNull(currentSortLabel) +
+            doc.select(".sort ul a").map { it.text().trim() }.filter { it.isNotBlank() }).distinct()
 
         val tags = buildList {
             when (route.kind) {
                 Kind.MODEL -> {
                     add(title)
-                    route.categorySlug?.let { cat ->
-                        val chip = doc.select(".tags-related a.tags__item")
-                            .firstOrNull { it.attr("href").contains("/$cat/") }
-                        val label = chip?.attr("title")?.trim()?.ifBlank { null } ?: titleCaseSlug(cat)
-                        add("$title · Category: $label")
-                    }
-                    route.sortSlug?.let { add("$title · Sort: ${labelForSortSlug(it)}") }
+                    chipLabels.filter { it != "All Videos" }
+                        .forEach { add("$title · Category: $it") }
+                    sortLabels.forEach { add("$title · Sort: $it") }
                 }
                 Kind.SITE -> {
                     add(title)
-                    route.sortSlug?.let { add("$title · Sort: ${labelForSortSlug(it)}") }
+                    chipLabels.filter { it != "All Network Videos" }.forEach { add(it) }
+                    sortLabels.forEach { add("$title · Sort: $it") }
                 }
                 Kind.NETWORK -> {
                     val clean = title.removeSuffix(" Network").trim().ifBlank { title }
                     add(clean)
-                    route.sortSlug?.let { add("$clean · Sort: ${labelForSortSlug(it)}") }
+                    chipLabels.filter { it != "All Network Videos" }.forEach { add(it) }
+                    sortLabels.forEach { add("$clean · Sort: $it") }
                 }
                 Kind.CATEGORY -> {
                     add(title)
-                    route.sortSlug?.let { add("$title · Sort: ${labelForSortSlug(it)}") }
+                    chipLabels.forEach { add(it) }
+                    sortLabels.forEach { add("$title · Sort: $it") }
                 }
                 else -> add(title)
             }

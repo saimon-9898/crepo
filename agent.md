@@ -243,3 +243,10 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   text results. Prefixed parsers kept for compat. NOT provider-controllable in Kotoro:
   per-tag colors and details-page layout (Related = horizontal slide; homepage = 2-col grid)
   — those are animez app rendering (no source checkout on device; APKs only in ~/animez-apks).
+- **WowXXX v5 (user: only page-1 videos; chips/sort missing):** walk bug — page 1 pre-seeded so
+  `added==0` broke the loop before page 2 (Giselle: 24 shown of 45; p2 has 21, p3 404). Fixed:
+  break only when `added==0 && p>1`. Chips+sorts moved FIRST in recommendations (before videos).
+  Every web chip + sort now also emits a tappable tag: model `<Name> · Category: X` /
+  `<Name> · Sort: X` for ALL chips (pattern-A search preserves the other dimension, e.g.
+  `/models/giselle-palmer/facial/latest-updates/`); site/network sibling/member names plain;
+  category related names plain. Tag row is the prominent surface in Kotoro details.
