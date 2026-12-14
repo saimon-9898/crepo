@@ -193,19 +193,23 @@ class WowXXX : MainAPI() {
                 return newSearchResponseList(listOf(card), false)
             }
 
-            // Plain query: videos + an exact-model card when the slug resolves.
+            // Plain query: video-page tags are plain names now, so resolve them here.
+            // An exact category name opens its category page (paginated like the web);
+            // an exact model/channel/network name opens that entity page first.
+            ensureCategoryIndex()
+            val categoryUrl = synchronized(cacheLock) { categoryIndex?.get(q.lowercase()) }
+            if (categoryUrl != null) {
+                val doc = getDoc(pageUrl(categoryUrl, page))
+                val items = doc?.videoCards() ?: emptyList()
+                return newSearchResponseList(items, doc?.let { hasNextPage(it) } ?: false)
+            }
+            val entityCards = if (page <= 1) plainEntityCards(q) else emptyList()
             val enc = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
             val base = "$mainUrl/search/$enc/relevance/"
             val url = if (page <= 1) base else "$base$page/"
             val doc = getDoc(url)
             val videos = doc?.videoCards() ?: emptyList()
-            val modelCard = if (page <= 1) {
-                resolveSlugUrl("models", slugify(q))?.let { modelUrl ->
-                    cacheEntity(q, modelUrl)
-                    newMovieSearchResponse("Model: $q", modelUrl, TvType.NSFW) {}
-                }
-            } else null
-            val items = (listOfNotNull(modelCard) + videos).distinctBy { it.url }
+            val items = (entityCards + videos).distinctBy { it.url }
             newSearchResponseList(items, doc?.let { hasNextPage(it) } ?: false)
         } catch (e: Exception) {
             newSearchResponseList(emptyList(), false)
@@ -217,6 +221,43 @@ class WowXXX : MainAPI() {
         val url = "$mainUrl/$section/$slug/"
         val doc = getDoc(url) ?: return null
         return if (isNotFound(doc)) null else url
+    }
+
+    /** First candidate path that serves a real page; misses are remembered for this session. */
+    private suspend fun probeUrl(candidates: List<String>): String? {
+        for (c in candidates.distinct()) {
+            val seenMiss = synchronized(cacheLock) { c in probeMisses }
+            if (seenMiss) continue
+            val url = "$mainUrl/$c/"
+            val doc = getDoc(url)
+            if (doc != null && !isNotFound(doc)) return url
+            synchronized(cacheLock) { probeMisses.add(c) }
+        }
+        return null
+    }
+
+    private suspend fun plainEntityCards(q: String): List<SearchResponse> {
+        val slug = slugify(q)
+        if (slug.isBlank()) return emptyList()
+        val flat = slug.replace("-", "")
+        fun cached(section: String) = cachedEntity(q)?.takeIf { it.contains("/$section/") }
+        val url = cached("models") ?: probeUrl(listOf("models/$slug"))
+            ?: cached("sites") ?: probeUrl(listOf("sites/$slug", "sites/$slug-com", "sites/$flat", "sites/$flat-com"))
+            ?: cached("networks") ?: probeUrl(listOf("networks/$slug", "networks/$slug-com", "networks/$flat-com", "networks/$flat"))
+            ?: return emptyList()
+        cacheEntity(q, url)
+        return listOf(newMovieSearchResponse(q, url, TvType.NSFW) {})
+    }
+
+    private suspend fun ensureCategoryIndex() {
+        if (synchronized(cacheLock) { categoryIndex } != null) return
+        try {
+            val doc = getDoc("$mainUrl/categories/") ?: return
+            val map = doc.categoryDirCards().associate { it.name.trim().lowercase() to it.url }
+            synchronized(cacheLock) { categoryIndex = map }
+        } catch (e: Exception) {
+            // Plain category taps then fall back to slug probing / text search.
+        }
     }
 
     private suspend fun resolvePrefixedUrl(prefix: String, nameValue: String): String {
@@ -374,31 +415,31 @@ class WowXXX : MainAPI() {
             }
         }.trim()
 
+        // Single plain-name tag set (no plain+prefixed duplicates): categories,
+        // network name, channel name, model names. search() resolves plain names.
         val tags = buildList {
             addAll(categories.map { it.first })
+            networks.firstOrNull()?.let { add(it.first) }
+            channels.firstOrNull()?.let { add(it.first) }
             addAll(models.map { it.first })
-            channels.firstOrNull()?.let { add("Channel: ${it.first}") }
-            networks.firstOrNull()?.let { add("Network: ${it.first}") }
-            categories.forEach { add("Category: ${it.first}") }
-            models.forEach { add("Model: ${it.first}") }
         }.filter { it.isNotBlank() }.distinct()
 
         val recommendations = mutableListOf<SearchResponse>()
         models.forEach { (label, href) ->
             cacheEntity(label, href)
-            recommendations.add(newMovieSearchResponse("Model: $label", href, TvType.NSFW) {})
+            recommendations.add(newMovieSearchResponse(label, href, TvType.NSFW) {})
         }
         channels.forEach { (label, href) ->
             cacheEntity(label, href)
-            recommendations.add(newMovieSearchResponse("Channel: $label", href, TvType.NSFW) {})
+            recommendations.add(newMovieSearchResponse(label, href, TvType.NSFW) {})
         }
         networks.forEach { (label, href) ->
             cacheEntity(label, href)
-            recommendations.add(newMovieSearchResponse("Network: $label", href, TvType.NSFW) {})
+            recommendations.add(newMovieSearchResponse(label, href, TvType.NSFW) {})
         }
         categories.forEach { (label, href) ->
             cacheEntity(label, href)
-            recommendations.add(newMovieSearchResponse("Category: $label", href, TvType.NSFW) {})
+            recommendations.add(newMovieSearchResponse(label, href, TvType.NSFW) {})
         }
         doc.videoCards().filter { it.url != url }.distinctBy { it.url }.forEach { recommendations.add(it) }
 
@@ -490,11 +531,7 @@ class WowXXX : MainAPI() {
         val chipCards = doc.select(".tags-related a.tags__item").mapNotNull { a ->
             val href = fixUrl(a.attr("href").trim()).takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val label = a.attr("title").trim().ifBlank { a.text().trim() }.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val cardName = when (route.kind) {
-                Kind.MODEL, Kind.CATEGORY -> if (label == "All Videos") label else "Category: $label"
-                Kind.SITE, Kind.NETWORK -> if (label == "All Network Videos") label else "Site: $label"
-                else -> label
-            }
+            val cardName = label
             cacheEntity(label, href)
             newMovieSearchResponse(cardName, href, TvType.NSFW) {}
         }.distinctBy { it.url to it.name }
@@ -521,16 +558,16 @@ class WowXXX : MainAPI() {
                     route.sortSlug?.let { add("$title · Sort: ${labelForSortSlug(it)}") }
                 }
                 Kind.SITE -> {
-                    add("Channel: $title")
+                    add(title)
                     route.sortSlug?.let { add("$title · Sort: ${labelForSortSlug(it)}") }
                 }
                 Kind.NETWORK -> {
                     val clean = title.removeSuffix(" Network").trim().ifBlank { title }
-                    add("Network: $clean")
+                    add(clean)
                     route.sortSlug?.let { add("$clean · Sort: ${labelForSortSlug(it)}") }
                 }
                 Kind.CATEGORY -> {
-                    add("Category: $title")
+                    add(title)
                     route.sortSlug?.let { add("$title · Sort: ${labelForSortSlug(it)}") }
                 }
                 else -> add(title)
@@ -822,5 +859,9 @@ class WowXXX : MainAPI() {
 
         private val entityCache = mutableMapOf<String, String>()
         private val lastUrlCache = mutableMapOf<String, String>()
+        private val probeMisses = mutableSetOf<String>()
+
+        @Volatile
+        private var categoryIndex: Map<String, String>? = null
     }
 }

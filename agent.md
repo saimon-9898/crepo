@@ -234,3 +234,12 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   TvSeries with episodes = every video (walks all pages, cap `MAX_LISTING_PAGES=40`,
   segment-aware base strip so `/categories/50/` keeps its slug) AND duplicates the same
   videos in recommendations (+chips/sorts/Next Page). Directories stay Movie. Build EXIT=0.
+- **WowXXX v4 tag dedupe (user screenshot):** video tags were doubled (plain + prefixed
+  `Category:/Model:/Channel:/Network:`). Now single plain-name set in bullet order
+  (categories, network, channel, models); entity/chip rec cards also plain-named; listing
+  tags plain (keeps `· Sort:` companions). `search()` plain resolution: cached
+  `/categories/` index exact-name -> category page videos (paginated); else entity probe
+  (models>sites>networks, slug/-com/flat candidates, session miss-cache) -> entity card +
+  text results. Prefixed parsers kept for compat. NOT provider-controllable in Kotoro:
+  per-tag colors and details-page layout (Related = horizontal slide; homepage = 2-col grid)
+  — those are animez app rendering (no source checkout on device; APKs only in ~/animez-apks).
