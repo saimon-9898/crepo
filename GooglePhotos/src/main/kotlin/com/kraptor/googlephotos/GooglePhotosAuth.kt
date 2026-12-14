@@ -11,6 +11,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.text.InputType
 import android.view.Gravity
@@ -39,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 
 /**
  * Cookie/session storage and the extension settings UI.
@@ -93,9 +96,54 @@ object GPAuth {
     private val COLOR_DANGER_FG = Color.parseColor("#FF8989")
 
     private var appContext: Context? = null
+    private var activityRef: WeakReference<Activity>? = null
+    private var settingsShowing = false
 
     fun init(context: Context) {
         appContext = context.applicationContext
+        findActivity(context)?.let { activityRef = WeakReference(it) }
+    }
+
+    /**
+     * Opens the Google Photos settings/sign-in dialog directly on the UI thread.
+     * Used when the user taps the "Sign in to Google Photos" tile, so the Sign in
+     * button is one tap away instead of hidden in the extension settings menu.
+     */
+    fun requestSignInFromUi() {
+        try {
+            Handler(Looper.getMainLooper()).post {
+                if (settingsShowing) return@post
+                val activity = activityRef?.get()?.takeIf { !it.isDestroyed }
+                if (activity == null) {
+                    Log.d(TAG, "requestSignInFromUi: no foreground activity available")
+                    return@post
+                }
+                showSettings(activity) { requestHomeReload() }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "requestSignInFromUi failed: ${e.message}")
+        }
+    }
+
+    /**
+     * Best-effort home refresh after signing in. Reflection keeps the plugin free of
+     * host-internal class references (MainActivity/Event), which newer CloudStream
+     * builds refuse to load from plugins.
+     */
+    fun requestHomeReload() {
+        try {
+            val activityClass = Class.forName("com.lagradost.cloudstream3.MainActivity")
+            val companion = activityClass.getField("Companion").get(null)
+            val event = companion.javaClass
+                .getMethod("getReloadHomeEvent")
+                .invoke(companion)
+            event?.javaClass
+                ?.getMethod("invoke", Any::class.java)
+                ?.invoke(event, true)
+        } catch (e: Throwable) {
+            // Not fatal: the user can pull-to-refresh/reopen home manually.
+            Log.d(TAG, "home reload event unavailable: ${e.javaClass.simpleName}")
+        }
     }
 
     private fun requireContext(context: Context? = null): Context =
@@ -331,6 +379,7 @@ object GPAuth {
             Log.d(TAG, "showSettings: context is not an Activity")
             return
         }
+        activityRef = WeakReference(activity)
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -474,6 +523,7 @@ object GPAuth {
         }
 
         dialog.setOnDismissListener {
+            settingsShowing = false
             saveAccountIndexFromField()
         }
 
@@ -483,6 +533,7 @@ object GPAuth {
             Log.d(TAG, "showSettings: dialog.show failed: ${e.message}")
             return
         }
+        settingsShowing = true
         val width = (activity.resources.displayMetrics.widthPixels * 0.92f).toInt()
             .coerceAtMost(dp(activity, 560))
         dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)

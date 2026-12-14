@@ -304,9 +304,10 @@ class GooglePhotos : MainAPI() {
     private suspend fun loginLoadResponse(url: String): LoadResponse =
         newMovieLoadResponse("Sign in to Google Photos", url, TvType.Others, url) {
             posterUrl = LOGIN_ICON
-            plot = "Open CloudStream Settings → Extensions → Google Photos → gear icon → “Sign in with Google”. " +
-                "If Google blocks the embedded browser, choose “Paste cookies” and paste a cookies.txt / Cookie header " +
-                "from a browser where photos.google.com is open. Then reload the home page."
+            plot = "The Google Photos sign-in dialog opens automatically when you tap this tile. " +
+                "If it does not appear, open CloudStream Settings → Extensions → Google Photos → gear icon → " +
+                "“Sign in with Google”, or use “Paste cookies”. After signing in, return here and the albums " +
+                "and videos will load."
             tags = listOf("Google Photos", "Login required")
         }
 
@@ -414,7 +415,12 @@ class GooglePhotos : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         return try {
             when {
-                isLoginUrl(url) -> loginLoadResponse(url)
+                isLoginUrl(url) -> {
+                    // Tapping the "Sign in to Google Photos" tile opens the login
+                    // dialog (with the Sign in with Google button) straight away.
+                    GPAuth.requestSignInFromUi()
+                    loginLoadResponse(url)
+                }
                 isAlbumUrl(url) -> loadAlbum(url)
                 isVideoUrl(url) -> loadVideo(url)
                 else -> null
