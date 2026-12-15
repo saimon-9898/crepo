@@ -872,20 +872,22 @@ object GPAuth {
                             null
                         }
                     }
-                    val albumsAsync = async {
+                    val stacksAsync = async {
                         try {
-                            GPApi.albumsProbe(cookieValue, GPApi.DEFAULT_UA)
+                            GPApi.stackProbes(cookieValue, GPApi.DEFAULT_UA)
                         } catch (e: Exception) {
-                            Log.d(TAG, "albums probe failed: ${e.message}")
-                            null
+                            Log.d(TAG, "stack probes failed: ${e.message}")
+                            emptyList()
                         }
                     }
-                    Triple(probesAsync.await(), transportAsync.await(), albumsAsync.await())
+                    Triple(probesAsync.await(), transportAsync.await(), stacksAsync.await())
                 }
             }
             val probes = result.first
             val transport = result.second
-            val albums = result.third
+            val stacks = result.third
+            val own = stacks.firstOrNull { it.label == "own client" }
+            val host = stacks.firstOrNull { it.label == "host app" }
             val alive = try {
                 !activity.isFinishing && !activity.isDestroyed
             } catch (e: Exception) {
@@ -897,11 +899,11 @@ object GPAuth {
             val verdict = when {
                 missing.isNotEmpty() -> "INCOMPLETE — missing cookies: ${missing.joinToString(", ")}"
                 emptyValues.isNotEmpty() -> "INCOMPLETE — empty values: ${emptyValues.joinToString(", ")}"
-                transport != null && transport.cookieLength <= 0 ->
-                    "TRANSPORT — the Cookie header did not reach the echo server"
-                albums != null && (albums.redirectedToLogin || !albums.hasWizData) ->
-                    "EXPIRED — Google accepts the request but treats it as signed out; export a fresh session"
-                albums != null && albums.hasWizData -> "VALID — Google served the signed-in album page"
+                own != null && own.signedIn -> "VALID — Google served the signed-in album page"
+                transport != null && transport.error != null ->
+                    "UNKNOWN — network blocked the header check (${transport.error})"
+                own != null && !own.signedIn && transport != null && transport.cookieReached ->
+                    "EXPIRED — Google treats these cookies as signed out; export a fresh session"
                 else -> "UNKNOWN — see probes below"
             }
 
@@ -915,22 +917,25 @@ object GPAuth {
                 appendLine("Auth value lengths: ${lengths.joinToString(" ") { "${it.first}=${it.second}" }}")
                 if (transport != null) {
                     val where = transport.url.substringAfter("//").substringBefore('/')
-                    if (transport.cookieLength > 0) {
+                    if (transport.cookieReached) {
                         appendLine("Header check: Cookie header reached $where (probe cookie echoed)")
                     } else {
                         appendLine("Header check: Cookie header did NOT reach $where${transport.error?.let { " ($it)" } ?: ""}")
                     }
                 }
-                if (albums != null) {
-                    if (albums.error != null) {
-                        appendLine("/albums probe error: ${albums.error}")
-                    } else {
-                        append("/albums: HTTP ${albums.code}")
-                        if (albums.redirectedToLogin) append(" · signed out")
-                        append(" · WIZ=${albums.hasWizData}")
-                        if (albums.finalUrl.isNotBlank()) append(" · ${albums.finalUrl}")
-                        appendLine()
+                for (stack in stacks) {
+                    append("${stack.label} /albums: ")
+                    if (stack.error != null) {
+                        appendLine("error: ${stack.error}")
+                        continue
                     }
+                    append("HTTP ${stack.code}")
+                    if (stack.signedIn) append(" · signed in") else append(" · signed out")
+                    if (stack.finalUrl.isNotBlank()) append(" · ${stack.finalUrl}")
+                    appendLine()
+                }
+                if (host != null && own != null && own.signedIn && !host.signedIn) {
+                    appendLine("Note: the host app's HTTP client loses the cookie; the plugin now uses its own client for every Google request.")
                 }
                 appendLine("Account index setting: ${accountIndex(activity)}")
                 appendLine()

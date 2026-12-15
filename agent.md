@@ -285,3 +285,14 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   real Google Cookie to postman-echo; replaced with a harmless `gp_transport_probe=1` cookie so no
   session data ever leaves Google. Verdict now says whether a Cookie header reaches an echo server at
   all, using the probe only. (v10 CI run 49478743459 failed on Maven Central HTTP 429, rerun cancelled.)
+- **GooglePhotos v11 (root cause):** the user's pasted cookie set is *valid* — verified from the agent
+  machine with the exact OkHttp build settings used by the plugin (manual `Cookie` header, Chrome/131 UA):
+  `/u/0/` and `/albums` return 200 with the signed-in page (1.29 MB, WIZ_global_data + SNlM0e +
+  AF_initDataCallback). On the device the same cookies through the host's shared `app` (NiceHttp)
+  return the signed-out `www.google.com/photos/about/` page for every slot, and v10's echo probe
+  showed the probe cookie never arriving -> the host HTTP stack loses the Cookie header.
+  v11 adds `GPHttp` (plugin-owned OkHttpClient) and routes **every** Google request through it
+  (bootstrap, slot probes, RPC POST, media probe); diagnostics now run `/albums` through both the own
+  client and the host stack (`stackProbes`) and print a VERDICT plus a note when the host stack loses
+  the cookie. `hasBatchexecute` now detects `Im6cmf` (the literal "batchexecute" never appears in the
+  bootstrap HTML). Build EXIT=0, cs3 114369 B, hash bbb78fb6…, no blocked host descriptors.

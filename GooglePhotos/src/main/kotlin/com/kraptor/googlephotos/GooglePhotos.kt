@@ -11,7 +11,6 @@ import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.VPNStatus
-import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mainPageOf
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
@@ -23,7 +22,6 @@ import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import com.lagradost.nicehttp.NiceResponse
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -672,40 +670,33 @@ class GooglePhotos : MainAPI() {
 
     /** Cheap GET probe (Range 0-1) to make sure the URL returns media and not an HTML login page. */
     private suspend fun probePlayable(url: String, headers: Map<String, String>): Boolean {
-        var response: NiceResponse? = null
-        return try {
-            response = app.get(
-                url = url,
-                headers = headers + mapOf("Range" to "bytes=0-1"),
-                timeout = 12L, // NiceHttp timeout is in seconds
-            )
-            val code = response.code
-            if (code !in 200..299) {
-                Log.d(TAG, "probe skip: http $code ${logUrl(url)}")
-                false
-            } else {
-                val contentType = response.headers["Content-Type"]?.lowercase(Locale.US).orEmpty()
-                if (contentType.contains("text/html") ||
-                    contentType.contains("application/json") ||
-                    contentType.contains("text/xml") ||
-                    contentType.contains("text/plain") ||
-                    contentType.contains("image/")
-                ) {
-                    Log.d(TAG, "probe skip: content-type=$contentType ${logUrl(url)}")
-                    false
-                } else {
-                    true
-                }
-            }
-        } catch (e: Exception) {
-            Log.d(TAG, "probe failed: ${e.javaClass.simpleName} ${logUrl(url)}")
-            false
-        } finally {
-            try {
-                response?.body?.close()
-            } catch (e: Exception) {
-                // ignore
-            }
+        val cookie = headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+        val response = GPHttp.get(
+            url = url,
+            headers = headers.filterKeys { !it.equals("Cookie", ignoreCase = true) } +
+                mapOf("Range" to "bytes=0-1"),
+            cookie = cookie,
+            timeoutSeconds = 15L,
+        )
+        if (response == null) {
+            Log.d(TAG, "probe failed: request error ${logUrl(url)}")
+            return false
         }
+        val code = response.code
+        if (code !in 200..299) {
+            Log.d(TAG, "probe skip: http $code ${logUrl(url)}")
+            return false
+        }
+        val contentType = response.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+        if (contentType.contains("text/html") ||
+            contentType.contains("application/json") ||
+            contentType.contains("text/xml") ||
+            contentType.contains("text/plain") ||
+            contentType.contains("image/")
+        ) {
+            Log.d(TAG, "probe skip: content-type=$contentType ${logUrl(url)}")
+            return false
+        }
+        return true
     }
 }

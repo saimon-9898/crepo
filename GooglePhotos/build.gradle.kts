@@ -1,5 +1,5 @@
 // Google Photos (photos.google.com) — browse albums and play your videos in CloudStream.
-version = 10
+version = 11
 
 cloudstream {
     authors     = listOf("kraptor")

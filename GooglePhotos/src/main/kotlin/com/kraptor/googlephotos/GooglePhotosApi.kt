@@ -110,39 +110,41 @@ object GPApi {
 
     // ------------------------------------------------------------------ bootstrap
 
+    private fun htmlHeaders(userAgent: String): Map<String, String> = mapOf(
+        "User-Agent" to userAgent,
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language" to "en-US,en;q=0.9",
+    )
+
+    /** True when a final URL is Google's signed-out landing page instead of the Photos app. */
+    private fun isSignedOutUrl(url: String): Boolean =
+        url.contains("accounts.google.com") ||
+            url.contains("ServiceLogin") ||
+            url.contains("/photos/about")
+
     /** Loads the Photos HTML bootstrap. Returns null when the cookie session is not signed in. */
     suspend fun bootstrap(cookie: String, accountIndex: Int, userAgent: String): Session? {
         if (cookie.isBlank()) return null
         val basePath = basePath(accountIndex)
-        return try {
-            val response = app.get(
-                url = "$BASE$basePath",
-                headers = mapOf(
-                    "Cookie" to cookie,
-                    "User-Agent" to userAgent,
-                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language" to "en-US,en;q=0.9",
-                ),
-                cookies = cookieMap(cookie),
-                timeout = 30L, // NiceHttp timeout is in seconds
-            )
-            val finalUrl = response.url
-            if (finalUrl.contains("accounts.google.com") || finalUrl.contains("ServiceLogin")) {
-                Log.d(TAG, "bootstrap: redirected to Google login (not signed in)")
-                return null
-            }
-            // Google may serve a different slot than the one requested (for example
-            // /u/1 -> /u/0 when that slot is empty). Trust the URL and adopt it.
-            val effectiveIndex = accountIndexRegex.find(finalUrl)
-                ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-            if (effectiveIndex != accountIndex) {
-                Log.d(TAG, "bootstrap: account index $accountIndex resolved to $effectiveIndex")
-            }
-            parseBootstrap(response.textLarge, effectiveIndex)
-        } catch (e: Exception) {
-            Log.d(TAG, "bootstrap failed: ${e.message}")
-            null
+        val response = GPHttp.get(
+            url = "$BASE$basePath",
+            headers = htmlHeaders(userAgent),
+            cookie = cookie,
+            timeoutSeconds = 30L,
+        ) ?: return null
+        val finalUrl = response.url
+        if (isSignedOutUrl(finalUrl)) {
+            Log.d(TAG, "bootstrap: redirected to Google login (not signed in) $finalUrl")
+            return null
         }
+        // Google may serve a different slot than the one requested (for example
+        // /u/1 -> /u/0 when that slot is empty). Trust the URL and adopt it.
+        val effectiveIndex = accountIndexRegex.find(finalUrl)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        if (effectiveIndex != accountIndex) {
+            Log.d(TAG, "bootstrap: account index $accountIndex resolved to $effectiveIndex")
+        }
+        return parseBootstrap(response.body, effectiveIndex)
     }
 
     /**
@@ -187,35 +189,27 @@ object GPApi {
     suspend fun diagnose(cookie: String, userAgent: String, indexes: IntRange = 0..7): List<BootstrapProbe> {
         val probes = mutableListOf<BootstrapProbe>()
         for (index in indexes) {
-            val probe = try {
-                val response = app.get(
-                    url = "$BASE${basePath(index)}",
-                    headers = mapOf(
-                        "Cookie" to cookie,
-                        "User-Agent" to userAgent,
-                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language" to "en-US,en;q=0.9",
-                    ),
-                    cookies = cookieMap(cookie),
-                    timeout = 15L,
-                )
-                val html = response.textLarge
+            val response = GPHttp.get(
+                url = "$BASE${basePath(index)}",
+                headers = htmlHeaders(userAgent),
+                cookie = cookie,
+                timeoutSeconds = 20L,
+            )
+            probes += if (response == null) {
+                BootstrapProbe(index, 0, "", false, false, false, false, false, 0, "request failed")
+            } else {
                 BootstrapProbe(
                     index = index,
                     httpCode = response.code,
                     finalUrl = response.url,
-                    redirectedToLogin = response.url.contains("accounts.google.com") ||
-                        response.url.contains("ServiceLogin"),
-                    hasWizData = html.contains("WIZ_global_data"),
-                    hasAtToken = html.contains("\"SNlM0e\""),
-                    hasInitData = html.contains("AF_initDataCallback"),
-                    hasBatchexecute = html.contains("batchexecute"),
-                    htmlLength = html.length,
+                    redirectedToLogin = isSignedOutUrl(response.url),
+                    hasWizData = response.body.contains("WIZ_global_data"),
+                    hasAtToken = response.body.contains("\"SNlM0e\""),
+                    hasInitData = response.body.contains("AF_initDataCallback"),
+                    hasBatchexecute = response.body.contains("Im6cmf") || response.body.contains("batchexecute"),
+                    htmlLength = response.body.length,
                 )
-            } catch (e: Exception) {
-                BootstrapProbe(index, 0, "", false, false, false, false, false, 0, e.message)
             }
-            probes += probe
         }
         return probes
     }
@@ -224,75 +218,87 @@ object GPApi {
      * Proves that a Cookie header really leaves the device and is not stripped by the
      * HTTP stack. Uses a harmless probe cookie -- never the Google session cookies.
      */
-    data class TransportProbe(val url: String, val cookieLength: Int, val error: String? = null)
+    data class TransportProbe(val url: String, val cookieReached: Boolean, val error: String? = null)
 
     suspend fun transportProbe(userAgent: String): TransportProbe {
         val targets = listOf("https://postman-echo.com/headers", "https://httpbingo.org/headers")
         for (url in targets) {
-            try {
-                val response = app.get(
-                    url = url,
-                    headers = mapOf("User-Agent" to userAgent, "Accept" to "application/json"),
-                    cookies = mapOf("gp_transport_probe" to "1"),
-                    timeout = 20L,
-                )
-                if (response.code !in 200..299) {
-                    Log.d(TAG, "transport probe $url http ${response.code}")
-                    continue
-                }
-                val headers = mapper.readTree(response.text).path("headers")
-                var echoed = ""
-                val fields = headers.fields()
-                while (fields.hasNext()) {
-                    val entry = fields.next()
-                    if (entry.key.equals("cookie", ignoreCase = true)) {
-                        echoed = entry.value.asText("")
-                    }
-                }
-                val reached = echoed.contains("gp_transport_probe=1")
-                return TransportProbe(url, if (reached) echoed.length else 0)
-            } catch (e: Exception) {
-                Log.d(TAG, "transport probe $url failed: ${e.message}")
+            val response = GPHttp.get(
+                url = url,
+                headers = mapOf("User-Agent" to userAgent, "Accept" to "application/json"),
+                cookie = "gp_transport_probe=1",
+                timeoutSeconds = 20L,
+            )
+            if (response == null || response.code !in 200..299) {
+                Log.d(TAG, "transport probe $url http ${response?.code}")
+                continue
             }
+            val headers = mapper.readTree(response.body).path("headers")
+            var echoed = ""
+            val fields = headers.fields()
+            while (fields.hasNext()) {
+                val entry = fields.next()
+                if (entry.key.equals("cookie", ignoreCase = true)) {
+                    echoed = entry.value.asText("")
+                }
+            }
+            // httpbingo returns header values as arrays; accept both shapes.
+            val value = if (echoed.isBlank() && headers.path("Cookie").isArray) {
+                headers.path("Cookie").path(0).asText("")
+            } else {
+                echoed
+            }
+            return TransportProbe(url, value.contains("gp_transport_probe=1"))
         }
-        return TransportProbe(targets.first(), -1, "echo servers unreachable")
+        return TransportProbe(targets.first(), false, "echo servers unreachable")
     }
 
-    /** Where a signed-in `/albums` request lands; a login redirect means the cookies are dead. */
-    data class AlbumsProbe(
+    /** One HTTP stack's view of a signed-in `/albums` request. */
+    data class StackProbe(
+        val label: String,
         val code: Int,
         val finalUrl: String,
-        val redirectedToLogin: Boolean,
-        val hasWizData: Boolean,
+        val signedIn: Boolean,
         val error: String? = null,
     )
 
-    suspend fun albumsProbe(cookie: String, userAgent: String): AlbumsProbe {
-        return try {
-            val response = app.get(
-                url = "$BASE/albums",
-                headers = mapOf(
-                    "Cookie" to cookie,
-                    "User-Agent" to userAgent,
-                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language" to "en-US,en;q=0.9",
-                ),
-                cookies = cookieMap(cookie),
-                timeout = 20L,
+    /**
+     * Requests `/albums` twice: once through this plugin's own OkHttp client and once
+     * through the host app's shared client. A difference between the two pinpoints a
+     * host-stack problem (for example a stripped Cookie header) instead of bad cookies.
+     */
+    suspend fun stackProbes(cookie: String, userAgent: String): List<StackProbe> {
+        val url = "$BASE/albums"
+        val own = GPHttp.get(url = url, headers = htmlHeaders(userAgent), cookie = cookie, timeoutSeconds = 25L)
+        val ownProbe = if (own == null) {
+            StackProbe("own client", 0, "", false, "request failed")
+        } else {
+            StackProbe(
+                label = "own client",
+                code = own.code,
+                finalUrl = own.url,
+                signedIn = !isSignedOutUrl(own.url) && own.body.contains("WIZ_global_data"),
             )
-            val html = response.textLarge
-            AlbumsProbe(
+        }
+        val hostProbe = try {
+            val response = app.get(
+                url = url,
+                headers = htmlHeaders(userAgent),
+                cookies = cookieMap(cookie),
+                timeout = 25L,
+            )
+            StackProbe(
+                label = "host app",
                 code = response.code,
                 finalUrl = response.url,
-                redirectedToLogin = response.url.contains("accounts.google.com") ||
-                    response.url.contains("ServiceLogin") ||
-                    response.url.contains("/photos/about"),
-                hasWizData = html.contains("WIZ_global_data"),
+                signedIn = !isSignedOutUrl(response.url) &&
+                    response.textLarge.contains("WIZ_global_data"),
             )
         } catch (e: Exception) {
-            Log.d(TAG, "albums probe failed: ${e.message}")
-            AlbumsProbe(0, "", false, false, e.message)
+            Log.d(TAG, "host stack probe failed: ${e.message}")
+            StackProbe("host app", 0, "", false, e.message)
         }
+        return listOf(ownProbe, hostProbe)
     }
 
     private fun parseBootstrap(html: String, accountIndex: Int): Session? {
@@ -384,7 +390,6 @@ object GPApi {
                 "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}"
             }
             val headers = mapOf(
-                "Cookie" to cookie,
                 "User-Agent" to userAgent,
                 "Content-Type" to "application/x-www-form-urlencoded;charset=UTF-8",
                 "X-Same-Domain" to "1",
@@ -399,18 +404,18 @@ object GPApi {
                 .add("f.req", fReq)
                 .add("at", session.at)
                 .build()
-            val response = app.post(
+            val response = GPHttp.post(
                 url = "$url?$query",
                 headers = headers,
-                cookies = cookieMap(cookie),
-                requestBody = body,
-                timeout = 45L, // NiceHttp timeout is in seconds
-            )
+                body = body,
+                cookie = cookie,
+                timeoutSeconds = 45L,
+            ) ?: return null
             if (response.code !in 200..299) {
                 Log.d(TAG, "rpc $rpcId http ${response.code}")
                 return null
             }
-            parseBatchexecute(response.text)
+            parseBatchexecute(response.body)
         } catch (e: Exception) {
             Log.d(TAG, "rpc $rpcId failed: ${e.message}")
             null
