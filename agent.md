@@ -281,3 +281,7 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   close window) because Photos sessions are short-lived. Build EXIT=0, cs3 111634 B, no blocked
   host descriptors. Next: user re-exports fresh cookies (the leaked password was changed, which
   revokes every exported session) and re-runs Diagnose.
+- **GooglePhotos v10 follow-up (security):** the first v10 push had the diagnostics echo probe send the
+  real Google Cookie to postman-echo; replaced with a harmless `gp_transport_probe=1` cookie so no
+  session data ever leaves Google. Verdict now says whether a Cookie header reaches an echo server at
+  all, using the probe only. (v10 CI run 49478743459 failed on Maven Central HTTP 429, rerun cancelled.)

@@ -866,7 +866,7 @@ object GPAuth {
                     }
                     val transportAsync = async {
                         try {
-                            GPApi.transportProbe(cookieValue, GPApi.DEFAULT_UA)
+                            GPApi.transportProbe(GPApi.DEFAULT_UA)
                         } catch (e: Exception) {
                             Log.d(TAG, "transport probe failed: ${e.message}")
                             null
@@ -915,10 +915,10 @@ object GPAuth {
                 appendLine("Auth value lengths: ${lengths.joinToString(" ") { "${it.first}=${it.second}" }}")
                 if (transport != null) {
                     val where = transport.url.substringAfter("//").substringBefore('/')
-                    if (transport.cookieLength >= 0) {
-                        appendLine("Header check: Cookie reached $where (${transport.cookieLength} chars)")
+                    if (transport.cookieLength > 0) {
+                        appendLine("Header check: Cookie header reached $where (probe cookie echoed)")
                     } else {
-                        appendLine("Header check: $where did not receive the Cookie header${transport.error?.let { " ($it)" } ?: ""}")
+                        appendLine("Header check: Cookie header did NOT reach $where${transport.error?.let { " ($it)" } ?: ""}")
                     }
                 }
                 if (albums != null) {

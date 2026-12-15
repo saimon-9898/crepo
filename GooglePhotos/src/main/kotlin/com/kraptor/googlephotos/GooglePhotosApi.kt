@@ -221,20 +221,19 @@ object GPApi {
     }
 
     /**
-     * Sends the same Cookie header to a public echo endpoint, to prove that the
-     * header really leaves the device (and is not stripped by the HTTP stack).
-     * Returns the echoed cookie length, or -1 when the server did not receive it.
+     * Proves that a Cookie header really leaves the device and is not stripped by the
+     * HTTP stack. Uses a harmless probe cookie -- never the Google session cookies.
      */
     data class TransportProbe(val url: String, val cookieLength: Int, val error: String? = null)
 
-    suspend fun transportProbe(cookie: String, userAgent: String): TransportProbe {
+    suspend fun transportProbe(userAgent: String): TransportProbe {
         val targets = listOf("https://postman-echo.com/headers", "https://httpbingo.org/headers")
         for (url in targets) {
             try {
                 val response = app.get(
                     url = url,
                     headers = mapOf("User-Agent" to userAgent, "Accept" to "application/json"),
-                    cookies = cookieMap(cookie),
+                    cookies = mapOf("gp_transport_probe" to "1"),
                     timeout = 20L,
                 )
                 if (response.code !in 200..299) {
@@ -242,15 +241,16 @@ object GPApi {
                     continue
                 }
                 val headers = mapper.readTree(response.text).path("headers")
-                var length = -1
+                var echoed = ""
                 val fields = headers.fields()
                 while (fields.hasNext()) {
                     val entry = fields.next()
                     if (entry.key.equals("cookie", ignoreCase = true)) {
-                        length = entry.value.asText("").length
+                        echoed = entry.value.asText("")
                     }
                 }
-                return TransportProbe(url, length)
+                val reached = echoed.contains("gp_transport_probe=1")
+                return TransportProbe(url, if (reached) echoed.length else 0)
             } catch (e: Exception) {
                 Log.d(TAG, "transport probe $url failed: ${e.message}")
             }
