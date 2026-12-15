@@ -270,3 +270,14 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   an unchecked cookie, one-shot auto-validate when settings opens, clipboard auto-fill in Paste
   cookies, `#HttpOnly_` support in Netscape exports (auth cookies are HttpOnly), and diagnostics
   pointers in the failure toasts. Build EXIT=0, cs3 104446 B, zero blocked host descriptors.
+- **GooglePhotos v10 (user's v9 diagnostics screenshot):** cookies were complete (SID/HSID/SSID/APISID/
+  SAPISID + __Secure-*PSID) yet every slot `/u/0..7` returned HTTP 200 at
+  `www.google.com/photos/about/` — verified from agent that this exact redirect is Google's
+  *signed-out* landing (unauthenticated `/u/N/` -> `/` -> about), so Google rejects the session.
+  v10 sends cookies through NiceHttp's `cookies` param as well as the header (`cookieMap`), and
+  diagnostics now print a **VERDICT** line + auth-cookie value lengths + a `postman-echo/httpbingo`
+  header-arrival check + a `/albums` probe (signed-out vs WIZ). Cookie help rewritten to gpwc's
+  incognito procedure (sign in in private window, open album list, export all incl. HttpOnly,
+  close window) because Photos sessions are short-lived. Build EXIT=0, cs3 111634 B, no blocked
+  host descriptors. Next: user re-exports fresh cookies (the leaked password was changed, which
+  revokes every exported session) and re-runs Diagnose.

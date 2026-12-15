@@ -46,6 +46,8 @@ import com.lagradost.api.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -745,16 +747,17 @@ object GPAuth {
      */
     private fun showCookieHelp(activity: Activity) {
         val message = """
-            Google blocks Google sign-in inside apps, so the embedded page always ends with “This browser or app may not be secure”.
+            Google blocks Google sign-in inside apps, so the embedded page always ends with “This browser or app may not be secure”. Cookie import is the only working method.
 
-            The working method:
+            Best way to export (keeps the session alive longer):
             1. Install Kiwi Browser (it supports desktop Chrome extensions).
-            2. In Kiwi, add the “Cookie-Editor” extension from the Chrome Web Store.
-            3. Open photos.google.com in Kiwi and sign in.
-            4. In Cookie-Editor tap Export → copy the JSON (or the Cookie header string).
-            5. Come back here → Sign in → Paste cookies → paste → Save.
+            2. Add the “Cookie-Editor” extension from the Chrome Web Store.
+            3. Open a new incognito window in Kiwi, sign in to Google, then open photos.google.com and your album list — make sure your albums really load.
+            4. In Cookie-Editor tap Export → JSON (export all cookies, HttpOnly included) and copy it.
+            5. Close the incognito window, come back here → Sign in → Paste cookies → Save.
+            6. If Google ever says the session is expired, repeat from step 3 — sessions are short-lived.
 
-            The export must include the account cookies SID, HSID, SSID, APISID, SAPISID and the __Secure-*PSID ones (domain .google.com). Cookie-Editor lists HttpOnly cookies too — do not filter them out.
+            The export must include SID, HSID, SSID, APISID, SAPISID and the __Secure-*PSID cookies (domain .google.com). Cookie-Editor lists HttpOnly cookies too — do not filter them out.
 
             Every Google account slot (/u/0 … /u/7) is tried automatically, so the account index never has to be guessed.
 
@@ -846,17 +849,43 @@ object GPAuth {
             return
         }
         toast(activity, "Checking Google session…", long = true)
-        val names = cookiePairs(cookieValue).keys
+        val pairs = cookiePairs(cookieValue)
+        val names = pairs.keys
         val missing = AUTH_COOKIE_NAMES.filter { it !in names }
+        val lengths = AUTH_COOKIE_NAMES.sorted().map { it to (pairs[it]?.length ?: 0) }
         CoroutineScope(Dispatchers.Main).launch {
-            val probes = withContext(Dispatchers.IO) {
-                try {
-                    GPApi.diagnose(cookieValue, GPApi.DEFAULT_UA)
-                } catch (e: Exception) {
-                    Log.d(TAG, "diagnose failed: ${e.message}")
-                    emptyList()
+            val result = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    val probesAsync = async {
+                        try {
+                            GPApi.diagnose(cookieValue, GPApi.DEFAULT_UA)
+                        } catch (e: Exception) {
+                            Log.d(TAG, "diagnose failed: ${e.message}")
+                            emptyList()
+                        }
+                    }
+                    val transportAsync = async {
+                        try {
+                            GPApi.transportProbe(cookieValue, GPApi.DEFAULT_UA)
+                        } catch (e: Exception) {
+                            Log.d(TAG, "transport probe failed: ${e.message}")
+                            null
+                        }
+                    }
+                    val albumsAsync = async {
+                        try {
+                            GPApi.albumsProbe(cookieValue, GPApi.DEFAULT_UA)
+                        } catch (e: Exception) {
+                            Log.d(TAG, "albums probe failed: ${e.message}")
+                            null
+                        }
+                    }
+                    Triple(probesAsync.await(), transportAsync.await(), albumsAsync.await())
                 }
             }
+            val probes = result.first
+            val transport = result.second
+            val albums = result.third
             val alive = try {
                 !activity.isFinishing && !activity.isDestroyed
             } catch (e: Exception) {
@@ -864,15 +893,49 @@ object GPAuth {
             }
             if (!alive) return@launch
 
+            val emptyValues = lengths.filter { it.second <= 0 }.map { it.first }
+            val verdict = when {
+                missing.isNotEmpty() -> "INCOMPLETE — missing cookies: ${missing.joinToString(", ")}"
+                emptyValues.isNotEmpty() -> "INCOMPLETE — empty values: ${emptyValues.joinToString(", ")}"
+                transport != null && transport.cookieLength <= 0 ->
+                    "TRANSPORT — the Cookie header did not reach the echo server"
+                albums != null && (albums.redirectedToLogin || !albums.hasWizData) ->
+                    "EXPIRED — Google accepts the request but treats it as signed out; export a fresh session"
+                albums != null && albums.hasWizData -> "VALID — Google served the signed-in album page"
+                else -> "UNKNOWN — see probes below"
+            }
+
             val report = buildString {
+                appendLine("VERDICT: $verdict")
+                appendLine()
                 appendLine("Cookie names present: ${names.sorted().joinToString(", ")}")
                 if (missing.isNotEmpty()) {
                     appendLine("Missing auth cookies: ${missing.joinToString(", ")}")
                 }
+                appendLine("Auth value lengths: ${lengths.joinToString(" ") { "${it.first}=${it.second}" }}")
+                if (transport != null) {
+                    val where = transport.url.substringAfter("//").substringBefore('/')
+                    if (transport.cookieLength >= 0) {
+                        appendLine("Header check: Cookie reached $where (${transport.cookieLength} chars)")
+                    } else {
+                        appendLine("Header check: $where did not receive the Cookie header${transport.error?.let { " ($it)" } ?: ""}")
+                    }
+                }
+                if (albums != null) {
+                    if (albums.error != null) {
+                        appendLine("/albums probe error: ${albums.error}")
+                    } else {
+                        append("/albums: HTTP ${albums.code}")
+                        if (albums.redirectedToLogin) append(" · signed out")
+                        append(" · WIZ=${albums.hasWizData}")
+                        if (albums.finalUrl.isNotBlank()) append(" · ${albums.finalUrl}")
+                        appendLine()
+                    }
+                }
                 appendLine("Account index setting: ${accountIndex(activity)}")
                 appendLine()
                 if (probes.isEmpty()) {
-                    appendLine("No probes ran (network error).")
+                    appendLine("No slot probes ran (network error).")
                 }
                 for (probe in probes) {
                     append("u/${probe.index}: ")

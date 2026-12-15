@@ -93,6 +93,21 @@ object GPApi {
         val livePhotoVideoUrl: String? = null,
     )
 
+    /** Splits a Cookie header into name/value pairs for NiceHttp's `cookies` parameter. */
+    fun cookieMap(cookie: String): Map<String, String> {
+        val result = linkedMapOf<String, String>()
+        for (part in cookie.split(';')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val eq = trimmed.indexOf('=')
+            if (eq <= 0) continue
+            val name = trimmed.substring(0, eq).trim()
+            val value = trimmed.substring(eq + 1).trim()
+            if (name.isNotEmpty() && value.isNotEmpty()) result[name] = value
+        }
+        return result
+    }
+
     // ------------------------------------------------------------------ bootstrap
 
     /** Loads the Photos HTML bootstrap. Returns null when the cookie session is not signed in. */
@@ -108,6 +123,7 @@ object GPApi {
                     "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language" to "en-US,en;q=0.9",
                 ),
+                cookies = cookieMap(cookie),
                 timeout = 30L, // NiceHttp timeout is in seconds
             )
             val finalUrl = response.url
@@ -180,6 +196,7 @@ object GPApi {
                         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                         "Accept-Language" to "en-US,en;q=0.9",
                     ),
+                    cookies = cookieMap(cookie),
                     timeout = 15L,
                 )
                 val html = response.textLarge
@@ -201,6 +218,81 @@ object GPApi {
             probes += probe
         }
         return probes
+    }
+
+    /**
+     * Sends the same Cookie header to a public echo endpoint, to prove that the
+     * header really leaves the device (and is not stripped by the HTTP stack).
+     * Returns the echoed cookie length, or -1 when the server did not receive it.
+     */
+    data class TransportProbe(val url: String, val cookieLength: Int, val error: String? = null)
+
+    suspend fun transportProbe(cookie: String, userAgent: String): TransportProbe {
+        val targets = listOf("https://postman-echo.com/headers", "https://httpbingo.org/headers")
+        for (url in targets) {
+            try {
+                val response = app.get(
+                    url = url,
+                    headers = mapOf("User-Agent" to userAgent, "Accept" to "application/json"),
+                    cookies = cookieMap(cookie),
+                    timeout = 20L,
+                )
+                if (response.code !in 200..299) {
+                    Log.d(TAG, "transport probe $url http ${response.code}")
+                    continue
+                }
+                val headers = mapper.readTree(response.text).path("headers")
+                var length = -1
+                val fields = headers.fields()
+                while (fields.hasNext()) {
+                    val entry = fields.next()
+                    if (entry.key.equals("cookie", ignoreCase = true)) {
+                        length = entry.value.asText("").length
+                    }
+                }
+                return TransportProbe(url, length)
+            } catch (e: Exception) {
+                Log.d(TAG, "transport probe $url failed: ${e.message}")
+            }
+        }
+        return TransportProbe(targets.first(), -1, "echo servers unreachable")
+    }
+
+    /** Where a signed-in `/albums` request lands; a login redirect means the cookies are dead. */
+    data class AlbumsProbe(
+        val code: Int,
+        val finalUrl: String,
+        val redirectedToLogin: Boolean,
+        val hasWizData: Boolean,
+        val error: String? = null,
+    )
+
+    suspend fun albumsProbe(cookie: String, userAgent: String): AlbumsProbe {
+        return try {
+            val response = app.get(
+                url = "$BASE/albums",
+                headers = mapOf(
+                    "Cookie" to cookie,
+                    "User-Agent" to userAgent,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language" to "en-US,en;q=0.9",
+                ),
+                cookies = cookieMap(cookie),
+                timeout = 20L,
+            )
+            val html = response.textLarge
+            AlbumsProbe(
+                code = response.code,
+                finalUrl = response.url,
+                redirectedToLogin = response.url.contains("accounts.google.com") ||
+                    response.url.contains("ServiceLogin") ||
+                    response.url.contains("/photos/about"),
+                hasWizData = html.contains("WIZ_global_data"),
+            )
+        } catch (e: Exception) {
+            Log.d(TAG, "albums probe failed: ${e.message}")
+            AlbumsProbe(0, "", false, false, e.message)
+        }
     }
 
     private fun parseBootstrap(html: String, accountIndex: Int): Session? {
@@ -310,6 +402,7 @@ object GPApi {
             val response = app.post(
                 url = "$url?$query",
                 headers = headers,
+                cookies = cookieMap(cookie),
                 requestBody = body,
                 timeout = 45L, // NiceHttp timeout is in seconds
             )
