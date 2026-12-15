@@ -31,6 +31,7 @@ object GPApi {
     private const val TAG = "GooglePhotos"
     private val mapper = ObjectMapper()
     private val nodes = JsonNodeFactory.instance
+    private val accountIndexRegex = Regex("/u/([0-9]+)(?:[/?#]|$)")
 
     /** Tokens scraped from the photos.google.com bootstrap page (`window.WIZ_global_data`). */
     data class Session(
@@ -114,21 +115,92 @@ object GPApi {
                 Log.d(TAG, "bootstrap: redirected to Google login (not signed in)")
                 return null
             }
-            if (accountIndex > 0) {
-                val marker = "/u/$accountIndex"
-                val accountOk = finalUrl.contains("$marker/") ||
-                    finalUrl.endsWith(marker) ||
-                    finalUrl.contains("$marker?")
-                if (!accountOk) {
-                    Log.d(TAG, "bootstrap: account index $accountIndex not available in this session")
-                    return null
-                }
+            // Google may serve a different slot than the one requested (for example
+            // /u/1 -> /u/0 when that slot is empty). Trust the URL and adopt it.
+            val effectiveIndex = accountIndexRegex.find(finalUrl)
+                ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            if (effectiveIndex != accountIndex) {
+                Log.d(TAG, "bootstrap: account index $accountIndex resolved to $effectiveIndex")
             }
-            parseBootstrap(response.textLarge, accountIndex)
+            parseBootstrap(response.textLarge, effectiveIndex)
         } catch (e: Exception) {
             Log.d(TAG, "bootstrap failed: ${e.message}")
             null
         }
+    }
+
+    /**
+     * Tries the configured account index first, then the other Google account slots.
+     *
+     * Cookie exports often belong to a different `/u/N` slot than the one the user
+     * guessed (or the slot redirects to another account), so the first slot that
+     * returns a signed-in Photos page wins. The returned Session carries the real
+     * account index, which callers should persist.
+     */
+    suspend fun bootstrapAny(cookie: String, preferredIndex: Int, userAgent: String): Session? {
+        val order = listOf(preferredIndex.coerceAtLeast(0)) + (0..7)
+        val tried = HashSet<Int>()
+        for (index in order) {
+            if (!tried.add(index)) continue
+            val session = bootstrap(cookie, index, userAgent)
+            if (session != null) {
+                if (session.accountIndex != preferredIndex) {
+                    Log.d(TAG, "bootstrapAny: using account index ${session.accountIndex}")
+                }
+                return session
+            }
+        }
+        return null
+    }
+
+    /** One probe result used by the in-app session diagnostics. */
+    data class BootstrapProbe(
+        val index: Int,
+        val httpCode: Int,
+        val finalUrl: String,
+        val redirectedToLogin: Boolean,
+        val hasWizData: Boolean,
+        val hasAtToken: Boolean,
+        val hasInitData: Boolean,
+        val hasBatchexecute: Boolean,
+        val htmlLength: Int,
+        val error: String? = null,
+    )
+
+    /** Checks every account slot and reports what Google returned (no cookie values). */
+    suspend fun diagnose(cookie: String, userAgent: String, indexes: IntRange = 0..7): List<BootstrapProbe> {
+        val probes = mutableListOf<BootstrapProbe>()
+        for (index in indexes) {
+            val probe = try {
+                val response = app.get(
+                    url = "$BASE${basePath(index)}",
+                    headers = mapOf(
+                        "Cookie" to cookie,
+                        "User-Agent" to userAgent,
+                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language" to "en-US,en;q=0.9",
+                    ),
+                    timeout = 15L,
+                )
+                val html = response.textLarge
+                BootstrapProbe(
+                    index = index,
+                    httpCode = response.code,
+                    finalUrl = response.url,
+                    redirectedToLogin = response.url.contains("accounts.google.com") ||
+                        response.url.contains("ServiceLogin"),
+                    hasWizData = html.contains("WIZ_global_data"),
+                    hasAtToken = html.contains("\"SNlM0e\""),
+                    hasInitData = html.contains("AF_initDataCallback"),
+                    hasBatchexecute = html.contains("batchexecute"),
+                    htmlLength = html.length,
+                )
+            } catch (e: Exception) {
+                BootstrapProbe(index, 0, "", false, false, false, false, false, 0, e.message)
+            }
+            probes += probe
+        }
+        return probes
     }
 
     private fun parseBootstrap(html: String, accountIndex: Int): Session? {

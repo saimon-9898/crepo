@@ -5,6 +5,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Application
 import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -62,6 +64,7 @@ object GPAuth {
     const val KEY_COOKIE = "cookie"
     const val KEY_ACCOUNT = "account_index"
     const val KEY_EMAIL = "email"
+    const val KEY_VALIDATED = "validated"
 
     private const val TAG = "GooglePhotos"
 
@@ -107,6 +110,7 @@ object GPAuth {
     private var activityRef: WeakReference<Activity>? = null
     private var settingsShowing = false
     private var lifecycleHooked = false
+    private var lastAutoValidatedCookie: String? = null
 
     fun init(context: Context) {
         val application = context.applicationContext
@@ -262,13 +266,27 @@ object GPAuth {
         prefs(context).getString(KEY_COOKIE, "")?.trim().orEmpty()
 
     fun setCookie(cookie: String, context: Context? = null) {
-        prefs(context).edit().putString(KEY_COOKIE, cookie.trim()).apply()
+        prefs(context).edit()
+            .putString(KEY_COOKIE, cookie.trim())
+            .putBoolean(KEY_VALIDATED, false)
+            .apply()
     }
 
     fun hasCookie(context: Context? = null): Boolean = cookie(context).isNotEmpty()
 
     fun clearCookie(context: Context? = null) {
-        prefs(context).edit().remove(KEY_COOKIE).remove(KEY_EMAIL).apply()
+        prefs(context).edit()
+            .remove(KEY_COOKIE)
+            .remove(KEY_EMAIL)
+            .remove(KEY_VALIDATED)
+            .apply()
+    }
+
+    fun isValidated(context: Context? = null): Boolean =
+        prefs(context).getBoolean(KEY_VALIDATED, false)
+
+    private fun setValidated(value: Boolean, context: Context? = null) {
+        prefs(context).edit().putBoolean(KEY_VALIDATED, value).apply()
     }
 
     fun accountIndex(context: Context? = null): Int =
@@ -379,9 +397,16 @@ object GPAuth {
         val pairs = linkedMapOf<String, String>()
         val nowSeconds = System.currentTimeMillis() / 1000L
         for (rawLine in text.lineSequence()) {
-            val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#")) continue
-            val cols = rawLine.split('\t')
+            var line = rawLine.trim()
+            if (line.isEmpty()) continue
+            // Netscape exports prefix HttpOnly cookies with "#HttpOnly_"; those are
+            // exactly the auth cookies (SID/HSID/SAPISID), so they must be kept.
+            if (line.startsWith("#HttpOnly_")) {
+                line = line.removePrefix("#HttpOnly_")
+            } else if (line.startsWith("#")) {
+                continue
+            }
+            val cols = line.split('\t')
             if (cols.size < 7) continue
             val domain = cols[0].trim().lowercase()
             if (!domain.contains("google.com")) continue
@@ -448,8 +473,15 @@ object GPAuth {
         if (c.isEmpty()) return "Not signed in — sign in below."
         val mail = email(context)
         val idx = accountIndex(context)
+        val validated = isValidated(context)
         return buildString {
-            append(if (mail.isNullOrBlank()) "Signed in (email unknown)" else "Signed in as $mail")
+            append(
+                when {
+                    !validated -> "Cookies saved, not validated yet"
+                    mail.isNullOrBlank() -> "Signed in (email unknown)"
+                    else -> "Signed in as $mail"
+                },
+            )
             append(" · cookies stored on this device only")
             if (idx > 0) append(" · account index $idx")
         }
@@ -548,6 +580,7 @@ object GPAuth {
         val pasteBtn = makeButton(activity, "Paste cookies", COLOR_SURFACE, Color.WHITE)
         val helpBtn = makeButton(activity, "How to get cookies", COLOR_SURFACE, Color.WHITE)
         val validateBtn = makeButton(activity, "Validate session", COLOR_SURFACE, Color.WHITE)
+        val diagnoseBtn = makeButton(activity, "Diagnose session", COLOR_SURFACE, Color.WHITE)
         val logoutBtn = makeButton(activity, "Log out", COLOR_DANGER_BG, COLOR_DANGER_FG)
         val closeBtn = makeButton(activity, "Close", COLOR_SURFACE, Color.WHITE)
 
@@ -555,13 +588,14 @@ object GPAuth {
         addButton(pasteBtn)
         addButton(helpBtn)
         addButton(validateBtn)
+        addButton(diagnoseBtn)
         addButton(logoutBtn)
 
         root.addView(makeLabel(
             activity,
             "Tip: if Google blocks the embedded sign-in (“browser may not be secure”), " +
-                "export cookies.txt from a desktop browser where photos.google.com is open and use “Paste cookies”. " +
-                "Cookies are stored only on this device.",
+                "export cookies from a browser where photos.google.com is signed in and use “Paste cookies”. " +
+                "Every Google account slot (/u/0…/u/7) is tried automatically. Cookies stay on this device.",
             Color.parseColor("#8A9099"),
             11f,
         ).apply {
@@ -613,10 +647,15 @@ object GPAuth {
                     refreshStatus()
                     onSaved()
                 } else {
-                    toast(activity, "Session invalid or expired", long = true)
+                    toast(activity, "Session invalid or expired — tap “Diagnose session” to see what Google returned.", long = true)
                     refreshStatus()
                 }
             }
+        }
+
+        diagnoseBtn.setOnClickListener {
+            saveAccountIndexFromField()
+            showDiagnostics(activity)
         }
 
         logoutBtn.setOnClickListener {
@@ -652,6 +691,18 @@ object GPAuth {
             signInBtn.requestFocus()
         } catch (e: Exception) {
             Log.d(TAG, "requestFocus failed: ${e.message}")
+        }
+
+        // Self-heal: cookies saved earlier (or saved by an older build) get checked
+        // quietly, so the status line never claims "Signed in" on an unchecked cookie.
+        // Only once per cookie: a failed probe walks every account slot.
+        val savedCookie = cookie(activity)
+        if (savedCookie.isNotEmpty() && !isValidated(activity) && lastAutoValidatedCookie != savedCookie) {
+            lastAutoValidatedCookie = savedCookie
+            validateAndSaveEmail(activity) { ok, _ ->
+                refreshStatus()
+                if (ok) onSaved()
+            }
         }
     }
 
@@ -702,6 +753,10 @@ object GPAuth {
             3. Open photos.google.com in Kiwi and sign in.
             4. In Cookie-Editor tap Export → copy the JSON (or the Cookie header string).
             5. Come back here → Sign in → Paste cookies → paste → Save.
+
+            The export must include the account cookies SID, HSID, SSID, APISID, SAPISID and the __Secure-*PSID ones (domain .google.com). Cookie-Editor lists HttpOnly cookies too — do not filter them out.
+
+            Every Google account slot (/u/0 … /u/7) is tried automatically, so the account index never has to be guessed.
 
             Cookie-Editor: chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm
 
@@ -760,8 +815,102 @@ object GPAuth {
         }
     }
 
-    // ------------------------------------------------------------------ paste cookies dialog
+    // ------------------------------------------------------------------ session diagnostics
 
+    private fun copyToClipboard(activity: Activity, label: String, text: String) {
+        try {
+            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
+        } catch (e: Exception) {
+            Log.d(TAG, "clipboard failed: ${e.message}")
+        }
+    }
+
+    private fun readClipboard(activity: Activity): String? = try {
+        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = clipboard?.primaryClip
+        if (clip == null || clip.itemCount == 0) null else clip.getItemAt(0).coerceToText(activity)?.toString()
+    } catch (e: Exception) {
+        Log.d(TAG, "clipboard read failed: ${e.message}")
+        null
+    }
+
+    /**
+     * Shows exactly what Google returns for each `/u/N` slot (no cookie values),
+     * so a failed validation can be diagnosed without guessing.
+     */
+    private fun showDiagnostics(activity: Activity) {
+        val cookieValue = cookie(activity)
+        if (cookieValue.isEmpty()) {
+            toast(activity, "No cookies saved. Sign in or paste cookies first.", long = true)
+            return
+        }
+        toast(activity, "Checking Google session…", long = true)
+        val names = cookiePairs(cookieValue).keys
+        val missing = AUTH_COOKIE_NAMES.filter { it !in names }
+        CoroutineScope(Dispatchers.Main).launch {
+            val probes = withContext(Dispatchers.IO) {
+                try {
+                    GPApi.diagnose(cookieValue, GPApi.DEFAULT_UA)
+                } catch (e: Exception) {
+                    Log.d(TAG, "diagnose failed: ${e.message}")
+                    emptyList()
+                }
+            }
+            val alive = try {
+                !activity.isFinishing && !activity.isDestroyed
+            } catch (e: Exception) {
+                true
+            }
+            if (!alive) return@launch
+
+            val report = buildString {
+                appendLine("Cookie names present: ${names.sorted().joinToString(", ")}")
+                if (missing.isNotEmpty()) {
+                    appendLine("Missing auth cookies: ${missing.joinToString(", ")}")
+                }
+                appendLine("Account index setting: ${accountIndex(activity)}")
+                appendLine()
+                if (probes.isEmpty()) {
+                    appendLine("No probes ran (network error).")
+                }
+                for (probe in probes) {
+                    append("u/${probe.index}: ")
+                    if (probe.error != null) {
+                        appendLine("error: ${probe.error}")
+                        continue
+                    }
+                    append("HTTP ${probe.httpCode}")
+                    if (probe.redirectedToLogin) append(" · redirected to login")
+                    append(
+                        " · WIZ=${probe.hasWizData} at=${probe.hasAtToken} " +
+                            "initData=${probe.hasInitData} rpc=${probe.hasBatchexecute} " +
+                            "len=${probe.htmlLength}",
+                    )
+                    if (probe.finalUrl.isNotBlank()) append(" · ${probe.finalUrl}")
+                    appendLine()
+                }
+            }
+
+            try {
+                AlertDialog.Builder(activity)
+                    .setTitle("Session diagnostics")
+                    .setMessage(report)
+                    .setPositiveButton("Copy report") { _, _ ->
+                        copyToClipboard(activity, "Google Photos diagnostics", report)
+                        toast(activity, "Diagnostics copied")
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            } catch (e: Exception) {
+                Log.d(TAG, "showDiagnostics dialog failed: ${e.message}")
+                copyToClipboard(activity, "Google Photos diagnostics", report)
+                toast(activity, "Diagnostics copied to clipboard", long = true)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ paste cookies dialog
     private fun showPasteDialog(activity: Activity, onSaved: () -> Unit) {
         val container = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -771,6 +920,7 @@ object GPAuth {
             activity,
             "Google blocks sign-in inside apps. Sign in with a real browser where photos.google.com is open, " +
                 "export cookies (Kiwi Browser + Cookie-Editor → Export), then paste the JSON or Cookie header here. " +
+                "If the export is on your clipboard it is filled in automatically. " +
                 "Entries are filtered to google.com automatically.",
             Color.parseColor("#B8BDC4"),
             12f,
@@ -778,8 +928,14 @@ object GPAuth {
             setPadding(0, 0, 0, dp(activity, 8))
         })
 
+        val clipText = readClipboard(activity)?.trim().orEmpty()
+        val prefill = if (clipText.length > 40 && clipText.contains("SID=")) {
+            clipText
+        } else {
+            cookie(activity)
+        }
         val edit = EditText(activity).apply {
-            setText(cookie(activity))
+            setText(prefill)
             hint = "Cookie: SID=…; HSID=…; SSID=…"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
@@ -833,7 +989,11 @@ object GPAuth {
                     if (ok) {
                         toast(activity, if (!mail.isNullOrBlank()) "Session OK: $mail" else "Session OK", long = true)
                     } else {
-                        toast(activity, "Cookies saved, but validation failed. They may be expired or incomplete.", long = true)
+                        toast(
+                            activity,
+                            "Cookies saved, but validation failed — tap “Diagnose session” for details.",
+                            long = true,
+                        )
                     }
                     onSaved()
                 }
@@ -864,14 +1024,23 @@ object GPAuth {
         scope.launch {
             val session = withContext(Dispatchers.IO) {
                 try {
-                    GPApi.bootstrap(cookieValue, account, GPApi.DEFAULT_UA)
+                    // Cookie exports usually come from the default /u/0 slot; try the
+                    // configured index first, then every slot and adopt the working one.
+                    GPApi.bootstrapAny(cookieValue, account, GPApi.DEFAULT_UA)
                 } catch (e: Exception) {
                     Log.d(TAG, "validate failed: ${e.message}")
                     null
                 }
             }
             if (session != null) {
+                if (session.accountIndex != account) {
+                    setAccountIndex(session.accountIndex, activity)
+                    Log.d(TAG, "validate: account index ${account} -> ${session.accountIndex}")
+                }
                 session.email?.let { setEmail(it, activity) }
+                setValidated(true, activity)
+            } else {
+                setValidated(false, activity)
             }
             val alive = try {
                 !activity.isFinishing && !activity.isDestroyed

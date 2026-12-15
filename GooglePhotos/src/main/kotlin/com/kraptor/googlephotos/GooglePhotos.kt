@@ -152,7 +152,9 @@ class GooglePhotos : MainAPI() {
             }
             if (bootstrapped == null) {
                 bootstrapped = try {
-                    GPApi.bootstrap(cookie, account, ua)
+                    // Wrong /u/N slot is the usual cause of "cookies saved but
+                    // validation failed"; try every slot and adopt the working one.
+                    GPApi.bootstrapAny(cookie, account, ua)
                 } catch (e: Exception) {
                     null
                 }
@@ -162,7 +164,14 @@ class GooglePhotos : MainAPI() {
                 Log.d(TAG, "session unavailable (not signed in or cookies expired)")
                 return@withLock null
             }
-            cachedSession = CachedSession(cookie, account, bootstrapped, current)
+            if (bootstrapped.accountIndex != account) {
+                try {
+                    GPAuth.setAccountIndex(bootstrapped.accountIndex)
+                } catch (e: Exception) {
+                    Log.d(TAG, "failed to persist account index: ${e.message}")
+                }
+            }
+            cachedSession = CachedSession(cookie, bootstrapped.accountIndex, bootstrapped, current)
             cookie to bootstrapped
         }
     }

@@ -258,3 +258,15 @@ Verify remote: `curl -sL .../builds/plugins.json | python3 -m json.tool`
   preserve category, site/network chips -> sibling site probe. Plain tag text now equals the
   chip card names in recommendations, so Kotoro can open the card directly. True in-place
   refilter of the same details screen is impossible provider-side (static load result).
+- **GooglePhotos v9 (user: "not working, try other methods" after cookie paste; screenshot showed
+  "cookies saved but validation failed" + account index 1):** root cause = old `bootstrap()` required
+  the final URL to contain the configured `/u/N/` marker, but Google serves/clamps a single-account
+  session from `/u/1/` at `/u/0/` (or redirects), so the check returned null on valid cookies.
+  Now `bootstrap()` trusts the final URL and adopts its slot; new `bootstrapAny()` walks every slot
+  (`/u/0..7`) and the working index is persisted (`GPAuth.setAccountIndex`) by validation and by
+  `session()`. Added an in-app **Diagnose session** report (per-slot HTTP code, login redirect,
+  WIZ/SNlM0e/initData/batchexecute flags, HTML length, which auth cookie names are missing — never
+  cookie values) + **Copy report**, `KEY_VALIDATED` so the status line no longer says "Signed in" for
+  an unchecked cookie, one-shot auto-validate when settings opens, clipboard auto-fill in Paste
+  cookies, `#HttpOnly_` support in Netscape exports (auth cookies are HttpOnly), and diagnostics
+  pointers in the failure toasts. Build EXIT=0, cs3 104446 B, zero blocked host descriptors.
